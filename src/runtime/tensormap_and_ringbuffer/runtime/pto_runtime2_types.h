@@ -320,18 +320,31 @@ typedef void (*PTO2InCoreFunc)(void** args, int32_t num_args);
 
 /**
  * Pause instruction for spin-wait loops
- * Include sched_yield() to prevent CPU starvation of other threads
+ * AICore/CCE defines one or more AIC-related macros — no OS, no sched_yield,
+ * no x86/aarch64 intrinsics.
+ * AICPU/Host: include sched_yield() to prevent CPU starvation of other threads.
  */
-#include <sched.h>
-#if defined(__aarch64__)
-    #define PTO2_SPIN_PAUSE()         do { __asm__ __volatile__("yield" ::: "memory"); sched_yield(); } while(0)
-    #define PTO2_SPIN_PAUSE_LIGHT()   __asm__ __volatile__("yield" ::: "memory")
-#elif defined(__x86_64__)
-    #define PTO2_SPIN_PAUSE()         do { __builtin_ia32_pause(); sched_yield(); } while(0)
-    #define PTO2_SPIN_PAUSE_LIGHT()   __builtin_ia32_pause()
-#else
-    #define PTO2_SPIN_PAUSE()         sched_yield()
+#if defined(__AIC__) || defined(__AIV__) \
+    || defined(__aic__) || defined(__aiv__) \
+    || defined(__AICORE__) || defined(__AICORE) || defined(AICORE) \
+    || defined(__CCE__) || defined(__cce__) \
+    || defined(__CCE_AIC__) || defined(__CCE_AICORE__) \
+    || defined(__ccec__) || defined(__CCEC__) \
+    || defined(__ARCH_AICORE__)
+    #define PTO2_SPIN_PAUSE()         ((void)0)
     #define PTO2_SPIN_PAUSE_LIGHT()   ((void)0)
+#else
+    #include <sched.h>
+    #if defined(__aarch64__)
+        #define PTO2_SPIN_PAUSE()         do { __asm__ __volatile__("yield" ::: "memory"); sched_yield(); } while(0)
+        #define PTO2_SPIN_PAUSE_LIGHT()   __asm__ __volatile__("yield" ::: "memory")
+    #elif defined(__x86_64__)
+        #define PTO2_SPIN_PAUSE()         do { __asm__ __volatile__("pause" ::: "memory"); sched_yield(); } while(0)
+        #define PTO2_SPIN_PAUSE_LIGHT()   __asm__ __volatile__("pause" ::: "memory")
+    #else
+        #define PTO2_SPIN_PAUSE()         sched_yield()
+        #define PTO2_SPIN_PAUSE_LIGHT()   ((void)0)
+    #endif
 #endif
 
 /**

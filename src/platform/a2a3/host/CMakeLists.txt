@@ -68,8 +68,10 @@ target_include_directories(host_runtime
         ${ASCEND_HOME_PATH}/pkg_inc
         ${ASCEND_HOME_PATH}/pkg_inc/runtime
         ${ASCEND_HOME_PATH}/pkg_inc/profiling
+        ${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/include/driver
+        ${ASCEND_HOME_PATH}/x86_64-linux/include/driver
         ${ASCEND_HOME_PATH}/aarch64-linux/include/driver
-)
+    )
 
 target_link_directories(host_runtime
     PRIVATE

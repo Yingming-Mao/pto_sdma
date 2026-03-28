@@ -141,6 +141,14 @@ Called during Phase 2a scheduling, after `build_pto2_payload`, for each tensor:
 
 ## Verification
 
+You can force prefetch off from the host side with an environment variable:
+
+```bash
+export PTO_ENABLE_SDMA_PREFETCH=0
+```
+
+Unset it (or set it to `1`) to restore the default behavior.
+
 Check the AICPU device log for prefetch initialization messages:
 
 ```bash

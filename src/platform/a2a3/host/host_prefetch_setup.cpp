@@ -15,9 +15,11 @@
 #include "device_runner.h"
 
 #include <acl/acl.h>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <cstring>
 #include <cstdio>
+#include <strings.h>
 
 // shmem host types (must match shmem's layout)
 struct host_stream_info_t {
@@ -57,8 +59,28 @@ static void* g_streams_device_ptr = nullptr;
 static void* g_op_res_device_ptr = nullptr;
 static void* g_opapi_handle = nullptr;
 
+static bool sdma_prefetch_enabled_by_env()
+{
+    const char* value = std::getenv("PTO_ENABLE_SDMA_PREFETCH");
+    if (value == nullptr || *value == '\0') {
+        return true;
+    }
+    if (std::strcmp(value, "0") == 0 ||
+        strcasecmp(value, "false") == 0 ||
+        strcasecmp(value, "off") == 0 ||
+        strcasecmp(value, "no") == 0) {
+        return false;
+    }
+    return true;
+}
+
 void* host_prefetch_setup()
 {
+    if (!sdma_prefetch_enabled_by_env()) {
+        LOG_INFO("SDMA prefetch: disabled by PTO_ENABLE_SDMA_PREFETCH");
+        return nullptr;
+    }
+
     // Resolve all required APIs via dlsym
     auto rtStreamGetSqid = reinterpret_cast<RtStreamGetSqidFn>(dlsym(RTLD_DEFAULT, "rtStreamGetSqid"));
     auto rtStreamGetCqid = reinterpret_cast<RtStreamGetCqidFn>(dlsym(RTLD_DEFAULT, "rtStreamGetCqid"));

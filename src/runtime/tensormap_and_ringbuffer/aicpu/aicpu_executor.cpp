@@ -677,6 +677,11 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
     // Fanout traversal statistics: how many downstream deps were notified after task completions
     uint64_t fanout_edges_notified = 0;
     int32_t fanout_max_degree = 0;
+    uint64_t prefetch_reserved_tasks = 0;
+    uint64_t prefetch_dispatch_hits = 0;
+    uint64_t prefetch_dispatch_misses = 0;
+    uint64_t sdma_prefetch_task_count = 0;
+    uint64_t sdma_prefetch_tensor_count = 0;
 
     bool made_progress = false;
 
@@ -936,6 +941,7 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                 PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][next_idx];
                 build_pto2_payload(payload, runtime, &task_descriptors[task_id & window_mask], task_descriptors, dep_list_pool, window_size);
                 // SDMA prefetch: push input tensor data into AICore's L2 while core is still busy
+                bool issued_sdma_prefetch = false;
                 if (aicpu_prefetch_available()) {
                     PTO2TaskDescriptor* prefetch_task = &task_descriptors[task_id & window_mask];
                     for (int p = 0; p < prefetch_task->param_count; p++) {
@@ -945,13 +951,19 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                             if (td.buffer.addr != 0 && td.buffer.size > 0) {
                                 aicpu_prefetch_tensor(reinterpret_cast<void*>(td.buffer.addr),
                                                       static_cast<size_t>(td.buffer.size), thread_idx);
+                                sdma_prefetch_tensor_count++;
+                                issued_sdma_prefetch = true;
                             }
                         }
                     }
                 }
+                if (issued_sdma_prefetch) {
+                    sdma_prefetch_task_count++;
+                }
                 prefetch_task_id_[core_id] = task_id;
                 prefetch_payload_idx_[core_id] = next_idx;
                 prefetch_valid_[core_id] = 1;
+                prefetch_reserved_tasks++;
                 made_progress = true;
                 if (is_stolen) ready_pop_steal++; else ready_pop_own++;
 #if PTO2_ORCH_PROFILING
@@ -976,6 +988,7 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                         prefetch_valid_[core_id] = 0;
                         prefetch_task_id_[core_id] = AICPU_TASK_INVALID;
                         prefetch_payload_idx_[core_id] = 0;
+                        prefetch_dispatch_hits++;
                         issue_dispatch(core_id, task_id, payload_idx);
                     } else {
                         bool is_stolen = false;
@@ -990,6 +1003,7 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                             int next_idx = 1 - s_current_payload_index[core_id];
                             PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][next_idx];
                             build_pto2_payload(payload, runtime, task, task_descriptors, dep_list_pool, window_size);
+                            prefetch_dispatch_misses++;
                             issue_dispatch(core_id, task_id, next_idx);
                         }
                     }
@@ -1166,6 +1180,19 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
         thread_idx, cycles_to_us(sched_dispatch_cycle), sched_dispatch_cycle * 100.0 / sched_total,
         (unsigned long long)ready_pop_own, (unsigned long long)ready_pop_steal,
         (ready_pop_own + ready_pop_steal) > 0 ? 100.0 * (double)ready_pop_steal / (double)(ready_pop_own + ready_pop_steal) : 0.0);
+    DEV_ALWAYS("Thread %d: --- Prefetch / Two-Slot ---", thread_idx);
+    DEV_ALWAYS("Thread %d:   reserved=%llu dispatched_from_prefetch=%llu inline_dispatch=%llu hit=%.1f%%",
+        thread_idx,
+        (unsigned long long)prefetch_reserved_tasks,
+        (unsigned long long)prefetch_dispatch_hits,
+        (unsigned long long)prefetch_dispatch_misses,
+        (prefetch_dispatch_hits + prefetch_dispatch_misses) > 0 ?
+            100.0 * (double)prefetch_dispatch_hits / (double)(prefetch_dispatch_hits + prefetch_dispatch_misses) : 0.0);
+    DEV_ALWAYS("Thread %d:   reserved_not_dispatched=%lld sdma_prefetch_tasks=%llu sdma_prefetch_tensors=%llu",
+        thread_idx,
+        (long long)(prefetch_reserved_tasks - prefetch_dispatch_hits),
+        (unsigned long long)sdma_prefetch_task_count,
+        (unsigned long long)sdma_prefetch_tensor_count);
 
     // --- Lock Contention (ready_q) ---
     DEV_ALWAYS("Thread %d: --- Lock Contention (ready_q) ---", thread_idx);

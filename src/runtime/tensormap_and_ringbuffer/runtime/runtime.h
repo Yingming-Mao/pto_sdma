@@ -156,6 +156,11 @@ public:
     bool enable_profiling;    // Enable profiling flag
     uint64_t perf_data_base;  // Performance data shared memory base address (device-side)
 
+    // SDMA prefetch: STARS channel workspace pointer (set by host, read by AICPU)
+    // Layout: [stars_channel_flag_info_t(64B)] [stars_channel_info_t[N]] [flag buffers]
+    // nullptr = prefetch disabled
+    void* sdma_prefetch_workspace;
+
 private:
     // Tensor pairs for host-device memory tracking
     TensorPair tensor_pairs[RUNTIME_MAX_TENSOR_PAIRS];

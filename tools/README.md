@@ -7,8 +7,56 @@
 - **[swimlane_converter.py](#swimlane_converterpy)** - 转换为 Chrome Trace Event 可视化格式
 - **[sched_overhead_analysis.py](#sched_overhead_analysispy)** - Scheduler 开销分析（Tail OH 分解）
 - **[perf_to_mermaid.py](#perf_to_mermaidpy)** - 转换为 Mermaid 依赖图
+- **[compare_runs.py / run_compare_two_dirs.sh](#compare_runs)** - 两个工作目录前后对比
 
 ---
+
+## compare_runs
+
+快速对比两套 PTO 工作目录（例如改动前/改动后）运行结果。
+
+### 一键入口
+
+```bash
+tools/run_compare_two_dirs.sh <left_dir> <right_dir> <kernels> <golden> [extra args...]
+```
+
+示例：
+
+```bash
+tools/run_compare_two_dirs.sh \
+  /inspire/.../simpler-PTO_before \
+  /inspire/.../simpler-PTO_after \
+  examples/host_build_graph/vector_example/kernels \
+  examples/host_build_graph/vector_example/golden.py \
+  -p a2a3 -d 0 --all --enable-profiling
+```
+
+该脚本只是封装了 `tools/compare_runs.py`，会按同一参数顺序先跑左目录再跑右目录，并输出汇总对比。
+
+### 稳定统计对比（推荐：重复 + warmup + 均值）
+
+针对 tensormap 示例提供批量重复跑法，减少单次抖动影响：
+
+```bash
+python3 tools/run_compare_tensormap_repeat.py \
+  /tmp/simpler-PTO-left-HEAD1 \
+  /tmp/simpler-PTO-right-HEAD \
+  -n 20 \
+  -w 3 \
+  -p a2a3 \
+  -d 0
+```
+
+参数说明：
+
+- `-n`: 统计时采样次数（默认 20）
+- `-w`: warmup 次数（默认 3）
+- `-p`: 平台（默认 a2a3）
+- `-d`: 设备（默认 0）
+- `--out-dir`: 输出目录（默认 `outputs/compare_runs_repeat`）
+
+结果会输出每个指标的 left/right 均值、delta、delta% 和标准差。
 
 ## swimlane_converter.py
 

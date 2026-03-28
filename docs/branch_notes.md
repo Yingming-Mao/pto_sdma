@@ -5,13 +5,23 @@ Last updated: 2026-03-24
 ## Baseline branch for a stable/compilable state
 
 - Branch: `baseline-no-doublebuffer`
-- Commit: `3633a6b`
+- Commit: `658e12b`
 - Purpose: Keep a stable, compile-first snapshot for tensormap_and_ringbuffer without double-buffer optimization work.
 - Included fixes:
   - `src/runtime/tensormap_and_ringbuffer/runtime/pto_runtime2_types.h`
     - AICore/AICPU/Host `PTO2_SPIN_PAUSE` macro compatibility fix.
   - `src/platform/a2a3/host/CMakeLists.txt`
     - include path fallback for `ascend_hal.h` (`x86_64` / `aarch64` driver include dirs).
+
+## Double-buffer experiment branch
+
+- Branch name: `backup/prefetch-current`
+- Purpose: Validate and keep `prefetch + two-slot payload` changes for sharing.
+- Current working tree state (during this session) includes AICPU double-buffer edits in:
+  - [src/runtime/tensormap_and_ringbuffer/aicpu/aicpu_executor.cpp](/inspire/sj-ssd/project/hardware-native-ai-system/maoyingming-253208110273/simpler-PTO/src/runtime/tensormap_and_ringbuffer/aicpu/aicpu_executor.cpp)
+- Dedicated backup branch created before further edits in this session.
+- Recommended branch baseline snapshot:
+  - `git checkout baseline-no-doublebuffer`
 
 ## Other notable files changed in current working tree (not committed on this branch)
 
@@ -34,6 +44,7 @@ And additional untracked tool/docs files you may see in local status:
 - `tools/compare_runs.py`
 - `tools/run_compare_two_dirs.sh`
 - `tools/run_compare_tensormap_two_dirs.sh`
+- `tools/run_compare_tensormap_repeat.py`
 - `examples/scripts/bench_dispatch_stress.py`
 - `examples/scripts/dispatch_stress/`
 - `examples/scripts/run_dispatch_stress_hw.sh`

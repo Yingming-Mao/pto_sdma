@@ -71,8 +71,9 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime* runtime, in
     write_reg(RegId::COND, AICORE_IDLE_VALUE);
 
     // Read per-core payload address from hank->task (written by AICPU before aicpu_ready)
-    __gm__ PTO2DispatchPayload* my_payload =
+    __gm__ PTO2DispatchPayload* payload_buffer_0 =
         reinterpret_cast<__gm__ PTO2DispatchPayload*>(my_hank->task);
+    __gm__ PTO2DispatchPayload* payload_buffer_1 = payload_buffer_0 + 1;
 
     bool profiling_enabled = runtime->enable_profiling;
     uint64_t kernel_ready_time = 0;
@@ -82,25 +83,31 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime* runtime, in
 
     // Phase 3: Main execution loop - poll register for tasks until exit signal
     volatile uint32_t task_id = 0;
-    volatile uint32_t last_task_id = 0;
+    volatile uint32_t last_task_id = UINT32_MAX;
 
     while (true) {
-        task_id = static_cast<uint32_t>(read_reg(RegId::DATA_MAIN_BASE));
-        if (task_id == AICORE_EXIT_SIGNAL) {
+        uint64_t reg_val = read_reg(RegId::DATA_MAIN_BASE);
+        if (reg_val == AICORE_EXIT_SIGNAL) {
             break;
         }
 
-        // Execute task if new (task_id encoding: 0=idle, task_id+1=task)
-        if (task_id == 0 || task_id == last_task_id) {
+        // Execute task if new (task_id encoding: (task_id << 1 | buffer_idx) + 1)
+        if (reg_val == 0) {
+            SPIN_WAIT_HINT();
+            continue;
+        }
+
+        task_id = static_cast<uint32_t>((reg_val - 1) >> 1);
+        uint32_t payload_idx = static_cast<uint32_t>((reg_val - 1) & 0x1);
+        if (task_id == last_task_id) {
             SPIN_WAIT_HINT();
             continue;
         }
 
         {
             // Invalidate cache to read fresh payload written by AICPU
-            dcci(my_payload, ENTIRE_DATA_CACHE);
-
-            __gm__ PTO2DispatchPayload* payload = my_payload;
+            __gm__ PTO2DispatchPayload* payload = payload_idx == 0 ? payload_buffer_0 : payload_buffer_1;
+            dcci(payload, ENTIRE_DATA_CACHE);
 
             write_reg(RegId::COND, MAKE_ACK_VALUE(payload->task_id));
 

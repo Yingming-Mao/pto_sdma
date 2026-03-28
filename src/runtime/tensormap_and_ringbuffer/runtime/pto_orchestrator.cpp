@@ -428,10 +428,10 @@ void pto2_submit_task(PTO2OrchestratorState* orch,
 
     // === STEP 5b: Check if task is already ready (all producers completed via early-return) ===
     // In AICPU parallel mode, early-return in pto2_add_consumer_to_producer may have
-    // already incremented aicpu_fanin_refcount for this task.  Now that fanin_count is
-    // finalized, check if the task is already satisfied and push it to the orchestrator
+    // already incremented aicpu_fanin_refcount for this task. Now that fanin_count is
+    // finalized, check if the task is already ready and push it to the orchestrator
     // ready queue so scheduler threads can pick it up without an O(N) scan.
-    if (orch->aicpu_fanin_refcount && fanin_count > 0) {
+    if (orch->aicpu_fanin_refcount) {
         int32_t slot = task_id & orch->aicpu_window_mask;
         int32_t refcount = __atomic_load_n(&orch->aicpu_fanin_refcount[slot], __ATOMIC_SEQ_CST);
         if (refcount >= fanin_count) {

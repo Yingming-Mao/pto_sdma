@@ -8,6 +8,7 @@
 #include "host/pto_runtime_c_api.h"
 
 #include "device_runner.h"
+#include "host_prefetch_setup.h"
 #include "common/unified_log.h"
 #include "runtime.h"
 
@@ -89,6 +90,13 @@ int init_runtime(RuntimeHandle runtime,
 
         if (result != 0) {
             r->~Runtime();
+        } else {
+            // Set up SDMA prefetch channel for AICPU (best-effort, non-fatal)
+            void* sdma_ws = host_prefetch_setup();
+            r->sdma_prefetch_workspace = sdma_ws;
+            if (sdma_ws) {
+                r->record_tensor_pair(nullptr, sdma_ws, 16 * 1024);
+            }
         }
 
         return result;

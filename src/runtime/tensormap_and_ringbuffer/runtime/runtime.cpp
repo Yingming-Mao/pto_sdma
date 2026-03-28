@@ -36,6 +36,9 @@ Runtime::Runtime() {
     orch_args_ = nullptr;
     orch_arg_count_ = 0;
 
+    // SDMA prefetch workspace (set by host if available)
+    sdma_prefetch_workspace = nullptr;
+
     // Initialize device orchestration SO binary
     device_orch_so_size_ = 0;
 

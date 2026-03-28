@@ -16,6 +16,7 @@
 #endif
 
 #include "aicpu/device_log.h"
+#include "aicpu/device_prefetch.h"
 #include "aicpu/device_time.h"
 #include "spin_hint.h"
 #include "runtime.h"
@@ -151,6 +152,9 @@ struct AicpuExecutor {
     // ===== Performance profiling state =====
     uint64_t dispatch_timestamps_[RUNTIME_MAX_WORKER];  // Per-core AICPU dispatch timestamp
     uint32_t core_dispatch_counts_[RUNTIME_MAX_WORKER]; // Per-core total dispatched task counter (for buffer management)
+    uint8_t prefetch_valid_[RUNTIME_MAX_WORKER];       // Prefetch slot valid flag per core
+    int32_t prefetch_task_id_[RUNTIME_MAX_WORKER];      // Task prepared for next dispatch
+    int prefetch_payload_idx_[RUNTIME_MAX_WORKER];      // Slot index prepared payload (0/1)
 
     // ===== Methods =====
     int init(Runtime* runtime);
@@ -174,6 +178,19 @@ private:
         uint64_t& hold_counter
 #endif
     );
+
+    inline bool pop_ready_task(
+        CoreType core_type,
+        int thread_idx,
+        int32_t& task_id,
+        bool& is_stolen
+#if PTO2_ORCH_PROFILING
+        , uint64_t& sched_dispatch_hit_wait,
+        uint64_t& sched_dispatch_hit_hold,
+        uint64_t& sched_dispatch_miss_wait,
+        uint64_t& sched_dispatch_miss_hold
+#endif
+    );
 };
 
 static AicpuExecutor g_aicpu_executor;
@@ -183,7 +200,8 @@ static constexpr int PTO2_MAX_SLOTS = PTO2_TASK_WINDOW_SIZE;
 static int s_pto2_fanin_refcount[PTO2_MAX_SLOTS];
 static volatile int32_t s_pto2_task_completed[PTO2_MAX_SLOTS];
 static int32_t s_pto2_completed_by_task[PTO2_MAX_SLOTS];  // task_id that set completed state (for slot-reuse validation)
-static PTO2DispatchPayload s_pto2_payload_per_core[RUNTIME_MAX_WORKER];
+static PTO2DispatchPayload s_pto2_payload_per_core[RUNTIME_MAX_WORKER][2] __attribute__((aligned(128)));
+static int s_current_payload_index[RUNTIME_MAX_WORKER] = {0};
 
 // ===== AicpuExecutor Method Implementations =====
 
@@ -225,6 +243,84 @@ inline void AicpuExecutor::enqueue_ready_task_with_profiling(
 #endif
 }
 
+// Pop one ready task from queue by core type. Returns true if a task was obtained.
+inline bool AicpuExecutor::pop_ready_task(
+    CoreType core_type,
+    int thread_idx,
+    int32_t& task_id,
+    bool& is_stolen
+#if PTO2_ORCH_PROFILING
+    , uint64_t& sched_dispatch_hit_wait,
+    uint64_t& sched_dispatch_hit_hold,
+    uint64_t& sched_dispatch_miss_wait,
+    uint64_t& sched_dispatch_miss_hold
+#endif
+) {
+    int my_shard = thread_idx % active_shards_;
+    task_id = AICPU_TASK_INVALID;
+    is_stolen = false;
+
+    if (core_type == CoreType::AIC) {
+        for (int k = 0; k < active_shards_ && task_id < 0; k++) {
+            int shard = (my_shard + k) % active_shards_;
+#if PTO2_ORCH_PROFILING
+            uint64_t _l0 = get_sys_cnt_aicpu();
+#endif
+            ready_queue_aic_lock_[shard].lock();
+#if PTO2_ORCH_PROFILING
+            uint64_t _l1 = get_sys_cnt_aicpu();
+#endif
+            if (ready_queue_aic_head_[shard] < ready_queue_aic_tail_[shard]) {
+                task_id = ready_queue_aic_[shard][ready_queue_aic_head_[shard]++ & AICPU_READY_MASK];
+                ready_queue_aic_lock_[shard].unlock();
+#if PTO2_ORCH_PROFILING
+                uint64_t _l2 = get_sys_cnt_aicpu();
+                sched_dispatch_hit_wait += (_l1 - _l0);
+                sched_dispatch_hit_hold += (_l2 - _l1);
+#endif
+                is_stolen = (k != 0);
+                return true;
+            }
+            ready_queue_aic_lock_[shard].unlock();
+#if PTO2_ORCH_PROFILING
+            uint64_t _l2 = get_sys_cnt_aicpu();
+            sched_dispatch_miss_wait += (_l1 - _l0);
+            sched_dispatch_miss_hold += (_l2 - _l1);
+#endif
+        }
+    } else {
+        for (int k = 0; k < active_shards_ && task_id < 0; k++) {
+            int shard = (my_shard + k) % active_shards_;
+#if PTO2_ORCH_PROFILING
+            uint64_t _l0 = get_sys_cnt_aicpu();
+#endif
+            ready_queue_aiv_lock_[shard].lock();
+#if PTO2_ORCH_PROFILING
+            uint64_t _l1 = get_sys_cnt_aicpu();
+#endif
+            if (ready_queue_aiv_head_[shard] < ready_queue_aiv_tail_[shard]) {
+                task_id = ready_queue_aiv_[shard][ready_queue_aiv_head_[shard]++ & AICPU_READY_MASK];
+                ready_queue_aiv_lock_[shard].unlock();
+#if PTO2_ORCH_PROFILING
+                uint64_t _l2 = get_sys_cnt_aicpu();
+                sched_dispatch_hit_wait += (_l1 - _l0);
+                sched_dispatch_hit_hold += (_l2 - _l1);
+#endif
+                is_stolen = (k != 0);
+                return true;
+            }
+            ready_queue_aiv_lock_[shard].unlock();
+#if PTO2_ORCH_PROFILING
+            uint64_t _l2 = get_sys_cnt_aicpu();
+            sched_dispatch_miss_wait += (_l1 - _l0);
+            sched_dispatch_miss_hold += (_l2 - _l1);
+#endif
+        }
+    }
+
+    return false;
+}
+
 /**
  * Handshake with all cores and discover their types
  * Sets up register addresses for fast dispatch.
@@ -241,8 +337,9 @@ int AicpuExecutor::handshake_all_cores(Runtime* runtime) {
     // Step 1: Write per-core payload addresses and send handshake signal
     // task must be written BEFORE aicpu_ready so AICore sees it after waking up
     for (int i = 0; i < cores_total_num_; i++) {
-        all_hanks[i].task = reinterpret_cast<uint64_t>(&s_pto2_payload_per_core[i]);
+        all_hanks[i].task = reinterpret_cast<uint64_t>(&s_pto2_payload_per_core[i][0]);
         all_hanks[i].aicpu_ready = 1;
+        s_current_payload_index[i] = 0;
     }
 
     // Step 2: Wait for all cores to respond, collect core type and register addresses
@@ -379,6 +476,9 @@ int AicpuExecutor::init(Runtime* runtime) {
     // Initialize executing_task_ids_ to AICPU_TASK_INVALID (idle)
     for (int i = 0; i < MAX_CORES_PER_THREAD; i++) {
         executing_task_ids_[i] = AICPU_TASK_INVALID;
+        prefetch_valid_[i] = 0;
+        prefetch_task_id_[i] = AICPU_TASK_INVALID;
+        prefetch_payload_idx_[i] = 0;
     }
 
     DEV_INFO("Config: threads=%d, cores=%d, cores_per_thread=%d", thread_num_, cores_total_num_, thread_cores_num_);
@@ -413,9 +513,15 @@ int AicpuExecutor::init(Runtime* runtime) {
     for (int i = 0; i < RUNTIME_MAX_WORKER; i++) {
         dispatch_timestamps_[i] = 0;
         core_dispatch_counts_[i] = 0;
+        prefetch_valid_[i] = 0;
+        prefetch_task_id_[i] = AICPU_TASK_INVALID;
+        prefetch_payload_idx_[i] = 0;
     }
 
     DEV_INFO("Init: PTO2 mode, task count from shared memory");
+
+    // Initialize SDMA prefetch (reads STARS channel info from workspace)
+    aicpu_prefetch_init(runtime->sdma_prefetch_workspace);
 
     finished_count_.store(0, std::memory_order_release);
 
@@ -572,6 +678,28 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
     uint64_t fanout_edges_notified = 0;
     int32_t fanout_max_degree = 0;
 
+    bool made_progress = false;
+
+    auto issue_dispatch = [&](int core_id, int task_id, int payload_idx) -> void {
+        if (profiling_enabled) {
+            dispatch_timestamps_[core_id] = get_sys_cnt_aicpu();
+            if (core_dispatch_counts_[core_id] >= PLATFORM_PROF_BUFFER_SIZE) {
+                perf_aicpu_switch_buffer(runtime, core_id, thread_idx);
+                core_dispatch_counts_[core_id] = 0;
+            }
+            core_dispatch_counts_[core_id]++;
+        }
+
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        uint64_t encoded_value = ((uint64_t)task_id << 1) | static_cast<uint64_t>(payload_idx);
+        write_reg(core_id_to_reg_addr_[core_id], RegId::DATA_MAIN_BASE, encoded_value + 1);
+        s_current_payload_index[core_id] = payload_idx;
+        executing_task_ids_[core_id] = task_id;
+        cur_thread_tasks_in_flight++;
+        made_progress = true;
+        DEV_DEBUG("Thread %d: Dispatching PTO2 task %d to core %d", thread_idx, task_id, core_id);
+    };
+
     while (true) {
 #if PTO2_ORCH_PROFILING
         sched_loop_count++;
@@ -597,7 +725,7 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
             if (all_cores_idle && orch_done) break;
         }
 
-        bool made_progress = false;
+        made_progress = false;
 
         // Process completed and dispatch FIRST to minimize Sched (dispatch→finish) latency.
         // Sched time = finish_ts - dispatch_ts; recording finish_ts here at loop start reduces
@@ -618,7 +746,8 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                 reg_task_id == executing_task_ids_[core_id] &&
                 reg_state == TASK_FIN_STATE) {
 
-                PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id];
+                int current_idx = s_current_payload_index[core_id];
+                PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][current_idx];
                 int32_t task_id = executing_task_ids_[core_id];
                 executing_task_ids_[core_id] = AICPU_TASK_INVALID;
 
@@ -785,6 +914,52 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
         }
         CYCLE_COUNT_LAP(sched_complete_cycle);
 
+        // Phase 2a: Prefetch next task for running cores (write payload into alternate slot early).
+        for (int i = 0; i < core_num; i++) {
+            int core_id = cur_thread_cores[i];
+            if (executing_task_ids_[core_id] == AICPU_TASK_INVALID) {
+                continue;
+            }
+            if (prefetch_valid_[core_id]) {
+                continue;
+            }
+
+            int32_t task_id = AICPU_TASK_INVALID;
+            bool is_stolen = false;
+            Handshake* h = &hank[core_id];
+            if (pop_ready_task(h->core_type, thread_idx, task_id, is_stolen
+#if PTO2_ORCH_PROFILING
+                               , sched_dispatch_hit_wait, sched_dispatch_hit_hold, sched_dispatch_miss_wait, sched_dispatch_miss_hold
+#endif
+            )) {
+                int next_idx = 1 - s_current_payload_index[core_id];
+                PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][next_idx];
+                build_pto2_payload(payload, runtime, &task_descriptors[task_id & window_mask], task_descriptors, dep_list_pool, window_size);
+                // SDMA prefetch: push input tensor data into AICore's L2 while core is still busy
+                if (aicpu_prefetch_available()) {
+                    PTO2TaskDescriptor* prefetch_task = &task_descriptors[task_id & window_mask];
+                    for (int p = 0; p < prefetch_task->param_count; p++) {
+                        PTOParamType ptype = prefetch_task->params[p].type;
+                        if (ptype == PTOParamType::INPUT || ptype == PTOParamType::INOUT) {
+                            TensorData& td = prefetch_task->params[p].tensor.data();
+                            if (td.buffer.addr != 0 && td.buffer.size > 0) {
+                                aicpu_prefetch_tensor(reinterpret_cast<void*>(td.buffer.addr),
+                                                      static_cast<size_t>(td.buffer.size), thread_idx);
+                            }
+                        }
+                    }
+                }
+                prefetch_task_id_[core_id] = task_id;
+                prefetch_payload_idx_[core_id] = next_idx;
+                prefetch_valid_[core_id] = 1;
+                made_progress = true;
+                if (is_stolen) ready_pop_steal++; else ready_pop_own++;
+#if PTO2_ORCH_PROFILING
+                // pop_ready_task already contributes to dispatch lock counters above
+#endif
+            }
+        }
+
         // Phase 2: Dispatch ready tasks to idle cores (register-based dispatch)
         if (cur_thread_tasks_in_flight < core_num) {
             for (int i = 0; i < core_num; i++) {
@@ -795,94 +970,28 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                 if (reg_state == TASK_FIN_STATE && executing_task_ids_[core_id] == AICPU_TASK_INVALID) {
                     Handshake* h = &hank[core_id];
                     int32_t task_id = AICPU_TASK_INVALID;
-#if PTO2_ORCH_PROFILING
-                    bool found_task = false;
-                    bool is_stolen = false;
-#endif
-                    int my_shard = thread_idx % active_shards_;
-                    if (h->core_type == CoreType::AIC) {
-                        for (int k = 0; k < active_shards_ && task_id < 0; k++) {
-                            int shard = (my_shard + k) % active_shards_;
-#if PTO2_ORCH_PROFILING
-                            uint64_t _l0 = get_sys_cnt_aicpu();
-#endif
-                            ready_queue_aic_lock_[shard].lock();
-#if PTO2_ORCH_PROFILING
-                            uint64_t _l1 = get_sys_cnt_aicpu();
-#endif
-                            if (ready_queue_aic_head_[shard] < ready_queue_aic_tail_[shard]) {
-                                task_id = ready_queue_aic_[shard][ready_queue_aic_head_[shard]++ & AICPU_READY_MASK];
-                                ready_queue_aic_lock_[shard].unlock();
-#if PTO2_ORCH_PROFILING
-                                uint64_t _l2 = get_sys_cnt_aicpu();
-                                sched_dispatch_hit_wait += (_l1 - _l0);
-                                sched_dispatch_hit_hold += (_l2 - _l1);
-                                found_task = true;
-                                is_stolen = (k != 0);
-#endif
-                                break;
-                            }
-                            ready_queue_aic_lock_[shard].unlock();
-#if PTO2_ORCH_PROFILING
-                            uint64_t _l2 = get_sys_cnt_aicpu();
-                            sched_dispatch_miss_wait += (_l1 - _l0);
-                            sched_dispatch_miss_hold += (_l2 - _l1);
-#endif
-                        }
+                    if (prefetch_valid_[core_id]) {
+                        task_id = prefetch_task_id_[core_id];
+                        int payload_idx = prefetch_payload_idx_[core_id];
+                        prefetch_valid_[core_id] = 0;
+                        prefetch_task_id_[core_id] = AICPU_TASK_INVALID;
+                        prefetch_payload_idx_[core_id] = 0;
+                        issue_dispatch(core_id, task_id, payload_idx);
                     } else {
-                        for (int k = 0; k < active_shards_ && task_id < 0; k++) {
-                            int shard = (my_shard + k) % active_shards_;
+                        bool is_stolen = false;
+                        if (pop_ready_task(h->core_type, thread_idx, task_id, is_stolen
 #if PTO2_ORCH_PROFILING
-                            uint64_t _l0 = get_sys_cnt_aicpu();
+                                          , sched_dispatch_hit_wait, sched_dispatch_hit_hold, sched_dispatch_miss_wait, sched_dispatch_miss_hold
 #endif
-                            ready_queue_aiv_lock_[shard].lock();
-#if PTO2_ORCH_PROFILING
-                            uint64_t _l1 = get_sys_cnt_aicpu();
-#endif
-                            if (ready_queue_aiv_head_[shard] < ready_queue_aiv_tail_[shard]) {
-                                task_id = ready_queue_aiv_[shard][ready_queue_aiv_head_[shard]++ & AICPU_READY_MASK];
-                                ready_queue_aiv_lock_[shard].unlock();
-#if PTO2_ORCH_PROFILING
-                                uint64_t _l2 = get_sys_cnt_aicpu();
-                                sched_dispatch_hit_wait += (_l1 - _l0);
-                                sched_dispatch_hit_hold += (_l2 - _l1);
-                                found_task = true;
-                                is_stolen = (k != 0);
-#endif
-                                break;
-                            }
-                            ready_queue_aiv_lock_[shard].unlock();
-#if PTO2_ORCH_PROFILING
-                            uint64_t _l2 = get_sys_cnt_aicpu();
-                            sched_dispatch_miss_wait += (_l1 - _l0);
-                            sched_dispatch_miss_hold += (_l2 - _l1);
-#endif
-                        }
-                    }
-#if PTO2_ORCH_PROFILING
-                    if (found_task) {
-                        if (is_stolen) ready_pop_steal++; else ready_pop_own++;
-                    }
-#endif
-                    if (task_id >= 0) {
-                        PTO2TaskDescriptor* task = &task_descriptors[task_id & window_mask];
-                        PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id];
-                        build_pto2_payload(payload, runtime, task, task_descriptors, dep_list_pool, window_size);
-                        // Performance profiling: check if buffer needs switching
-                        if (profiling_enabled) {
-                            dispatch_timestamps_[core_id] = get_sys_cnt_aicpu();
-                            if (core_dispatch_counts_[core_id] >= PLATFORM_PROF_BUFFER_SIZE) {
-                                perf_aicpu_switch_buffer(runtime, core_id, thread_idx);
-                                core_dispatch_counts_[core_id] = 0;
-                            }
-                            core_dispatch_counts_[core_id]++;
-                        }
+                        )) {
+                            if (is_stolen) ready_pop_steal++; else ready_pop_own++;
 
-                        write_reg(reg_addr, RegId::DATA_MAIN_BASE, static_cast<uint64_t>(task_id + 1));
-                        executing_task_ids_[core_id] = task_id;
-                        cur_thread_tasks_in_flight++;
-                        made_progress = true;
-                        DEV_DEBUG("Thread %d: Dispatching PTO2 task %d to core %d", thread_idx, task_id, core_id);
+                            PTO2TaskDescriptor* task = &task_descriptors[task_id & window_mask];
+                            int next_idx = 1 - s_current_payload_index[core_id];
+                            PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][next_idx];
+                            build_pto2_payload(payload, runtime, task, task_descriptors, dep_list_pool, window_size);
+                            issue_dispatch(core_id, task_id, next_idx);
+                        }
                     }
                 }
             }
@@ -914,15 +1023,19 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                 PTO2TaskDescriptor* t = &task_descriptors[slot];
                 int32_t fanin_count = __atomic_load_n(&t->fanin_count, __ATOMIC_ACQUIRE);
                 if (fanin_count == 0) {
-                    // Mark as enqueued (state=1) to prevent double-enqueue
-                    __atomic_store_n(&s_pto2_task_completed[slot], 1, __ATOMIC_RELEASE);
-                    enqueue_ready_task_with_profiling(
-                        idx, t->worker_type, thread_idx
+                    // Mark as enqueued only if this is the first enqueue path to
+                    // avoid duplicate ready submissions.
+                    int32_t expected = 0;
+                    if (__atomic_compare_exchange_n(&s_pto2_task_completed[slot], &expected, 1,
+                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        enqueue_ready_task_with_profiling(
+                            idx, t->worker_type, thread_idx
 #if PTO2_ORCH_PROFILING
-                        , sched_scan_ready_wait, sched_scan_ready_hold
+                            , sched_scan_ready_wait, sched_scan_ready_hold
 #endif
-                    );
-                    made_progress = true;
+                        );
+                        made_progress = true;
+                    }
                 }
             }
         }
@@ -1377,6 +1490,9 @@ int AicpuExecutor::run(Runtime* runtime) {
 }
 
 void AicpuExecutor::deinit() {
+    // Shutdown SDMA prefetch streams
+    aicpu_prefetch_deinit();
+
     // Cleanup runtime execution state (clear all max slots for safety)
     for (int s = 0; s < MAX_AICPU_THREADS; s++) {
         ready_queue_aic_head_[s] = 0;
@@ -1463,7 +1579,8 @@ void AicpuExecutor::diagnose_stuck_state(Runtime* runtime, int thread_idx,
         if (reg_state != TASK_FIN_STATE || task_id >= 0) {
             busy_cores++;
             if (task_id >= 0) {
-                PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id];
+                int debug_idx = s_current_payload_index[core_id];
+                PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][debug_idx];
                 DEV_ALWAYS("  Core %d [%s, BUSY]: COND=0x%lx (reg_task_id=%d, reg_state=%s), executing_task_id=%d, kernel_id=%d",
                         core_id, core_type_str, reg_val, reg_task_id,
                         reg_state == TASK_FIN_STATE ? "FIN" : "ACK",

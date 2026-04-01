@@ -7,8 +7,8 @@
 
 #include "device_runner.h"
 
+#include <chrono>
 #include <dlfcn.h>
-
 // Include HAL constants from CANN (header only, library loaded dynamically)
 #include "ascend_hal.h"
 #include "host/host_regs.h"  // Register address retrieval
@@ -19,6 +19,12 @@
 
 namespace {
 void* g_hal_handle = nullptr;
+
+using SteadyClock = std::chrono::steady_clock;
+
+long long elapsed_us(const SteadyClock::time_point& start, const SteadyClock::time_point& end) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+}
 
 using HalHostRegisterFn = int (*)(void* dev_ptr, size_t size, unsigned int flags, int device_id, void** host_ptr);
 using HalHostUnregisterFn = int (*)(void* host_ptr, int device_id);
@@ -279,6 +285,8 @@ int DeviceRunner::run(Runtime& runtime,
     const std::vector<uint8_t>& aicpu_so_binary,
     const std::vector<uint8_t>& aicore_kernel_binary,
     int launch_aicpu_num) {
+    auto run_start = SteadyClock::now();
+    auto phase_start = run_start;
 
     // Validate launch_aicpu_num
     if (launch_aicpu_num < 1 || launch_aicpu_num > PLATFORM_MAX_AICPU_THREADS) {
@@ -331,6 +339,7 @@ int DeviceRunner::run(Runtime& runtime,
         LOG_ERROR("init_aicore_register_addresses failed: %d", rc);
         return rc;
     }
+    auto regs_done = SteadyClock::now();
 
     // Calculate number of AIC cores (1/3 of total)
     int num_aic = block_dim;  // Round up for 1/3
@@ -377,6 +386,7 @@ int DeviceRunner::run(Runtime& runtime,
         LOG_ERROR("init_runtime_args failed: %d", rc);
         return rc;
     }
+    auto runtime_args_done = SteadyClock::now();
 
     std::cout << "\n=== launch_aicpu_kernel DynTileFwkKernelServerInit===" << '\n';
     // Launch AICPU init kernel
@@ -386,6 +396,7 @@ int DeviceRunner::run(Runtime& runtime,
         kernel_args_.finalize_runtime_args();
         return rc;
     }
+    auto aicpu_init_launch_done = SteadyClock::now();
 
     std::cout << "\n=== launch_aicpu_kernel DynTileFwkKernelServer===" << '\n';
     // Launch AICPU main kernel
@@ -395,6 +406,7 @@ int DeviceRunner::run(Runtime& runtime,
         kernel_args_.finalize_runtime_args();
         return rc;
     }
+    auto aicpu_main_launch_done = SteadyClock::now();
 
     std::cout << "\n=== launch_aicore_kernel===" << '\n';
     // Launch AICore kernel
@@ -404,6 +416,7 @@ int DeviceRunner::run(Runtime& runtime,
         kernel_args_.finalize_runtime_args();
         return rc;
     }
+    auto aicore_launch_done = SteadyClock::now();
 
     // Poll and collect performance data (must be before stream sync)
     if (runtime.enable_profiling) {
@@ -418,6 +431,7 @@ int DeviceRunner::run(Runtime& runtime,
         kernel_args_.finalize_runtime_args();
         return rc;
     }
+    auto aicpu_sync_done = SteadyClock::now();
 
     std::cout << "\n=== rtStreamSynchronize stream_aicore_===" << '\n';
     rc = rtStreamSynchronize(stream_aicore_);
@@ -426,6 +440,19 @@ int DeviceRunner::run(Runtime& runtime,
         kernel_args_.finalize_runtime_args();
         return rc;
     }
+    auto aicore_sync_done = SteadyClock::now();
+
+    LOG_INFO(
+        "LAUNCH_TIMING(us): regs=%lld runtime_args=%lld aicpu_init_launch=%lld aicpu_main_launch=%lld "
+        "aicore_launch=%lld sync_aicpu=%lld sync_aicore=%lld total=%lld",
+        elapsed_us(phase_start, regs_done),
+        elapsed_us(regs_done, runtime_args_done),
+        elapsed_us(runtime_args_done, aicpu_init_launch_done),
+        elapsed_us(aicpu_init_launch_done, aicpu_main_launch_done),
+        elapsed_us(aicpu_main_launch_done, aicore_launch_done),
+        elapsed_us(aicore_launch_done, aicpu_sync_done),
+        elapsed_us(aicpu_sync_done, aicore_sync_done),
+        elapsed_us(run_start, aicore_sync_done));
 
     // Print collected performance data (after stream sync)
     if (runtime.enable_profiling) {
@@ -574,7 +601,6 @@ int DeviceRunner::launch_aicore_kernel(rtStream_t stream, Runtime* runtime) {
         LOG_ERROR("rtRegisterAllKernel failed: %d", rc);
         return rc;
     }
-
     struct Args {
         Runtime* runtime;
     };
@@ -689,4 +715,3 @@ void DeviceRunner::poll_and_collect_performance_data(int expected_tasks) {
 int DeviceRunner::export_swimlane_json(const std::string& output_path) {
     return perf_collector_.export_swimlane_json(output_path);
 }
-

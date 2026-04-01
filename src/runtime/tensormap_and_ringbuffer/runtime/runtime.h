@@ -135,6 +135,13 @@ struct Task {
  */
 class Runtime {
 public:
+    enum PrefetchMode : uint32_t {
+        PREFETCH_MODE_BASELINE = 0,  // No Phase 2a reserve/build, no SDMA
+        PREFETCH_MODE_TWOSLOT = 1,   // Phase 2a reserve/build only, no SDMA
+        PREFETCH_MODE_SDMA = 2,      // Phase 2a reserve/build + SDMA prefetch
+        PREFETCH_MODE_SDMA_FAKE = 3, // Phase 2a reserve/build + fake SDMA bookkeeping (no DMA)
+    };
+
     // Handshake buffers for AICPU-AICore communication
     Handshake workers[RUNTIME_MAX_WORKER];  // Worker (AICore) handshake buffers
     int worker_count;                       // Number of active workers
@@ -142,6 +149,8 @@ public:
     // Execution parameters for AICPU scheduling
     int sche_cpu_num;  // Number of AICPU threads for scheduling
     int ready_queue_shards;  // Number of ready queue shards (1..MAX_AICPU_THREADS, default MAX-1)
+    uint32_t prefetch_mode;  // Runtime-selected prefetch mode (baseline / twoslot / sdma)
+    uint64_t sdma_prefetch_min_bytes;  // Minimum task input bytes required before issuing SDMA prefetch
 
     // Ring buffer size overrides (0 = use compile-time defaults)
     uint64_t pto2_task_window_size;

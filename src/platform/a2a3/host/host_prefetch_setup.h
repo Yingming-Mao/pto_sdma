@@ -15,13 +15,15 @@
 /**
  * Set up SDMA prefetch channels for AICPU use.
  *
- * Creates a device-only stream, allocates a workspace, and runs
+ * Creates device-only streams, allocates a workspace, and runs
  * AclnnShmemSdmaStarsQuery to populate the STARS channel info.
+ *
+ * @param channel_count  Number of STARS channels/streams to create.
  *
  * @return  Device GM pointer to the sdma_workspace, or nullptr on failure.
  *          Caller must free with aclrtFree when done.
  */
-void* host_prefetch_setup();
+void* host_prefetch_setup(int channel_count);
 
 /**
  * Tear down SDMA prefetch channels.

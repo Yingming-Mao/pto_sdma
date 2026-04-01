@@ -347,9 +347,12 @@ class KernelCompiler:
             include_dirs = include_dirs + orch_includes
 
         # Resolve toolchain: HOST_GXX needs no runtime-specific extras
+        # host_build_graph orchestration runs on host CPU, others run on AICPU (aarch64)
+        a2a3_fallback = (ToolchainType.HOST_GXX if runtime_name == "host_build_graph"
+                         else ToolchainType.AARCH64_GXX)
         toolchain_type = self._get_toolchain(
             get_orchestration_compiler,
-            {"a2a3": ToolchainType.AARCH64_GXX, "a2a3sim": ToolchainType.HOST_GXX}
+            {"a2a3": a2a3_fallback, "a2a3sim": ToolchainType.HOST_GXX}
         )
         toolchain = self.aarch64 if toolchain_type == ToolchainType.AARCH64_GXX else self.host_gxx
 

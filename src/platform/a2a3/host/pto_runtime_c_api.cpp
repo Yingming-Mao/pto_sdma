@@ -11,6 +11,7 @@
 #include "host_prefetch_setup.h"
 #include "common/unified_log.h"
 #include "runtime.h"
+#include "common/platform_config.h"
 
 extern "C" {
 
@@ -91,12 +92,7 @@ int init_runtime(RuntimeHandle runtime,
         if (result != 0) {
             r->~Runtime();
         } else {
-            // Set up SDMA prefetch channel for AICPU (best-effort, non-fatal)
-            void* sdma_ws = host_prefetch_setup();
-            r->sdma_prefetch_workspace = sdma_ws;
-            if (sdma_ws) {
-                r->record_tensor_pair(nullptr, sdma_ws, 16 * 1024);
-            }
+            r->sdma_prefetch_workspace = nullptr;
         }
 
         return result;
@@ -186,8 +182,19 @@ int launch_runtime(RuntimeHandle runtime,
         std::vector<uint8_t> aicpu_vec(aicpu_binary, aicpu_binary + aicpu_size);
         std::vector<uint8_t> aicore_vec(aicore_binary, aicore_binary + aicore_size);
 
-        // Run the runtime (device initialization is handled internally)
         Runtime* r = static_cast<Runtime*>(runtime);
+        const int worker_count = block_dim * PLATFORM_CORES_PER_BLOCKDIM;
+
+        if (r->sdma_prefetch_workspace != nullptr) {
+            host_prefetch_teardown(r->sdma_prefetch_workspace);
+            r->sdma_prefetch_workspace = nullptr;
+        }
+
+        if (runner.ensure_device_set(device_id) == 0) {
+            r->sdma_prefetch_workspace = host_prefetch_setup(worker_count);
+        }
+
+        // Run the runtime (device initialization is handled internally)
         return runner.run(*r, block_dim, device_id, aicpu_vec, aicore_vec, aicpu_thread_num);
     } catch (...) {
         return -1;
@@ -202,9 +209,13 @@ int finalize_runtime(RuntimeHandle runtime) {
         Runtime* r = static_cast<Runtime*>(runtime);
         int rc = validate_runtime_impl(r);
 
+        host_prefetch_teardown(r->sdma_prefetch_workspace);
+        r->sdma_prefetch_workspace = nullptr;
+
         // Clean cached resources to prepare for next test
         DeviceRunner& runner = DeviceRunner::get();
         runner.clean_cache();
+        runner.finalize();
         
         // Call destructor (user will call free())
         r->~Runtime();

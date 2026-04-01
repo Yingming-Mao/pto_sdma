@@ -119,6 +119,7 @@ PTO2SharedMemoryHandle* pto2_sm_create_from_buffer(void* sm_base,
     handle->dep_list_pool = (PTO2DepListEntry*)ptr;
 
     pto2_sm_init_header(handle, task_window_size, heap_size, dep_list_pool_size);
+    pto2_sm_reset(handle);
     return handle;
 }
 

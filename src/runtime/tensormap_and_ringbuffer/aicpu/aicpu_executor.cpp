@@ -64,6 +64,14 @@ constexpr int MAX_AIC_PER_THREAD = PLATFORM_MAX_AIC_PER_THREAD;
 constexpr int MAX_AIV_PER_THREAD = PLATFORM_MAX_AIV_PER_THREAD;
 constexpr int MAX_CORES_PER_THREAD = PLATFORM_MAX_CORES_PER_THREAD;
 
+enum PrefetchDispatchKind : uint8_t {
+    PREFETCH_DISPATCH_INLINE = 0,
+    PREFETCH_DISPATCH_LOCAL_NO_SDMA = 1,
+    PREFETCH_DISPATCH_LOCAL_SDMA = 2,
+    PREFETCH_DISPATCH_LOCAL_SDMA_FAKE = 3,
+    PREFETCH_DISPATCH_STOLEN = 4,
+};
+
 // Maximum tasks for ready queue (PTO2 mode uses shared memory task count)
 constexpr int AICPU_MAX_READY_TASKS = 16384;
 constexpr int AICPU_READY_MASK = AICPU_MAX_READY_TASKS - 1;
@@ -147,14 +155,38 @@ struct AicpuExecutor {
 
     // Orchestration SO handle - defer dlclose until all tasks complete
     void* orch_so_handle_{nullptr};
+    DeviceOrchestrationFunc orch_func_{nullptr};
+    DeviceOrchestrationConfigFunc orch_config_func_{nullptr};
+    uint64_t orch_so_hash_{0};
+    size_t orch_so_size_{0};
     char orch_so_path_[256]{};  // Path to orchestration SO file for cleanup
+
+    // Cached device-orchestration runtime for repeated launches in the same
+    // process. Reuse avoids reallocating scheduler/orchestrator state every run.
+    PTO2Runtime* orch_runtime_{nullptr};
+    void* orch_runtime_sm_base_{nullptr};
+    void* orch_runtime_gm_heap_{nullptr};
+    uint64_t orch_runtime_task_window_size_{0};
+    uint64_t orch_runtime_heap_size_{0};
+    uint64_t orch_runtime_dep_list_pool_size_{0};
 
     // ===== Performance profiling state =====
     uint64_t dispatch_timestamps_[RUNTIME_MAX_WORKER];  // Per-core AICPU dispatch timestamp
     uint32_t core_dispatch_counts_[RUNTIME_MAX_WORKER]; // Per-core total dispatched task counter (for buffer management)
+    uint8_t dispatch_used_prefetch_[RUNTIME_MAX_WORKER];  // Whether current in-flight task used prefetched payload
+    uint8_t dispatch_prefetch_kind_[RUNTIME_MAX_WORKER];  // Inline / local prefetch / stolen prefetch
+    uint64_t dispatch_task_input_bytes_[RUNTIME_MAX_WORKER];  // Input bytes consumed by current in-flight task
+    uint64_t dispatch_sdma_bytes_[RUNTIME_MAX_WORKER];  // Bytes actually SDMA-prefetched for current in-flight task
+    uint64_t dispatch_prefetch_issue_timestamps_[RUNTIME_MAX_WORKER];  // AICPU timestamp when SDMA/fake issue happened
     uint8_t prefetch_valid_[RUNTIME_MAX_WORKER];       // Prefetch slot valid flag per core
     int32_t prefetch_task_id_[RUNTIME_MAX_WORKER];      // Task prepared for next dispatch
     int prefetch_payload_idx_[RUNTIME_MAX_WORKER];      // Slot index prepared payload (0/1)
+    uint64_t prefetch_task_input_bytes_[RUNTIME_MAX_WORKER];  // Input bytes for reserved prefetched task
+    uint64_t prefetch_sdma_bytes_[RUNTIME_MAX_WORKER];  // Bytes actually SDMA-prefetched for reserved task
+    uint64_t prefetch_issue_timestamps_[RUNTIME_MAX_WORKER];  // AICPU timestamp when SDMA/fake issue happened
+    uint32_t prefetch_mode_{Runtime::PREFETCH_MODE_TWOSLOT};  // baseline / twoslot / sdma
+    int sdma_prefetch_ready_threshold_{0};             // Minimum ready queue depth required to issue SDMA prefetch
+    uint64_t sdma_prefetch_min_bytes_{0};              // Minimum task input bytes required to issue SDMA prefetch
 
     // ===== Methods =====
     int init(Runtime* runtime);
@@ -194,6 +226,52 @@ private:
 };
 
 static AicpuExecutor g_aicpu_executor;
+
+static uint64_t hash_orchestration_so(const void* data, size_t size) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t hash = 1469598103934665603ULL;  // FNV-1a 64-bit offset basis
+    for (size_t i = 0; i < size; i++) {
+        hash ^= static_cast<uint64_t>(bytes[i]);
+        hash *= 1099511628211ULL;
+    }
+    hash ^= static_cast<uint64_t>(size);
+    hash *= 1099511628211ULL;
+    return hash;
+}
+
+static uint64_t count_prefetchable_input_bytes(const PTO2TaskDescriptor* task) {
+    if (task == nullptr) {
+        return 0;
+    }
+
+    uint64_t total = 0;
+    for (int p = 0; p < task->param_count; p++) {
+        PTOParamType ptype = task->params[p].type;
+        if (ptype != PTOParamType::INPUT && ptype != PTOParamType::INOUT) {
+            continue;
+        }
+        const TensorData& td = task->params[p].tensor.data();
+        if (td.buffer.addr != 0 && td.buffer.size > 0) {
+            total += static_cast<uint64_t>(td.buffer.size);
+        }
+    }
+    return total;
+}
+
+static int read_sdma_prefetch_ready_threshold() {
+    const char* env = std::getenv("PTO_SDMA_PREFETCH_READY_THRESHOLD");
+    if (env == nullptr || *env == '\0') {
+        return 0;
+    }
+
+    char* end = nullptr;
+    long value = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || value <= 0) {
+        return 0;
+    }
+
+    return static_cast<int>(value);
+}
 
 // PTO2 device-mode state (shared memory view + per-task fanin refcount)
 static constexpr int PTO2_MAX_SLOTS = PTO2_TASK_WINDOW_SIZE;
@@ -479,6 +557,8 @@ int AicpuExecutor::init(Runtime* runtime) {
         prefetch_valid_[i] = 0;
         prefetch_task_id_[i] = AICPU_TASK_INVALID;
         prefetch_payload_idx_[i] = 0;
+        prefetch_task_input_bytes_[i] = 0;
+        prefetch_sdma_bytes_[i] = 0;
     }
 
     DEV_INFO("Config: threads=%d, cores=%d, cores_per_thread=%d", thread_num_, cores_total_num_, thread_cores_num_);
@@ -486,7 +566,8 @@ int AicpuExecutor::init(Runtime* runtime) {
     // Initialize runtime execution state
     // Task count comes from PTO2 shared memory
     if (runtime->get_pto2_gm_sm_ptr()) {
-        int32_t pto2_count = *static_cast<const volatile int32_t*>(runtime->get_pto2_gm_sm_ptr());
+        const auto* header = static_cast<const PTO2SharedMemoryHeader*>(runtime->get_pto2_gm_sm_ptr());
+        int32_t pto2_count = header != nullptr ? PTO2_LOAD_ACQUIRE(&header->current_task_index) : 0;
         total_tasks_.store(pto2_count > 0 ? pto2_count : 0, std::memory_order_release);
     } else {
         total_tasks_.store(0, std::memory_order_release);
@@ -513,19 +594,45 @@ int AicpuExecutor::init(Runtime* runtime) {
     for (int i = 0; i < RUNTIME_MAX_WORKER; i++) {
         dispatch_timestamps_[i] = 0;
         core_dispatch_counts_[i] = 0;
+        dispatch_used_prefetch_[i] = 0;
+        dispatch_prefetch_kind_[i] = PREFETCH_DISPATCH_INLINE;
+        dispatch_task_input_bytes_[i] = 0;
+        dispatch_sdma_bytes_[i] = 0;
+        dispatch_prefetch_issue_timestamps_[i] = 0;
         prefetch_valid_[i] = 0;
         prefetch_task_id_[i] = AICPU_TASK_INVALID;
         prefetch_payload_idx_[i] = 0;
+        prefetch_task_input_bytes_[i] = 0;
+        prefetch_sdma_bytes_[i] = 0;
+        prefetch_issue_timestamps_[i] = 0;
     }
 
     DEV_INFO("Init: PTO2 mode, task count from shared memory");
 
     // Initialize SDMA prefetch (reads STARS channel info from workspace)
+    prefetch_mode_ = runtime->prefetch_mode;
     aicpu_prefetch_init(runtime->sdma_prefetch_workspace);
+    sdma_prefetch_ready_threshold_ = read_sdma_prefetch_ready_threshold();
+    sdma_prefetch_min_bytes_ = runtime->sdma_prefetch_min_bytes;
+    const char* prefetch_mode_name =
+        prefetch_mode_ == Runtime::PREFETCH_MODE_BASELINE ? "baseline" :
+        prefetch_mode_ == Runtime::PREFETCH_MODE_TWOSLOT ? "twoslot" :
+        prefetch_mode_ == Runtime::PREFETCH_MODE_SDMA ? "sdma" : "sdma_fake";
+    DEV_ALWAYS("Prefetch mode: %s", prefetch_mode_name);
+    if (sdma_prefetch_ready_threshold_ > 0) {
+        DEV_ALWAYS("SDMA prefetch trigger: ready_queue_len >= %d", sdma_prefetch_ready_threshold_);
+    }
+    if (sdma_prefetch_min_bytes_ > 0) {
+        DEV_ALWAYS("SDMA prefetch min bytes: task_input_bytes >= %llu",
+                   (unsigned long long)sdma_prefetch_min_bytes_);
+    }
 
     finished_count_.store(0, std::memory_order_release);
 
     init_done_.store(true, std::memory_order_release);
+    DEV_ALWAYS("AICPU_INIT_DONE: threads=%d total_cores=%d orch_on_host=%d total_tasks=%d",
+               thread_num_, cores_total_num_, orch_on_host ? 1 : 0,
+               total_tasks_.load(std::memory_order_acquire));
     DEV_INFO("AicpuExecutor: Init complete");
     return 0;
 }
@@ -682,10 +789,45 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
     uint64_t prefetch_dispatch_misses = 0;
     uint64_t sdma_prefetch_task_count = 0;
     uint64_t sdma_prefetch_tensor_count = 0;
+    uint64_t sdma_prefetch_total_bytes = 0;
+    uint64_t fake_prefetch_task_count = 0;
+    uint64_t fake_prefetch_tensor_count = 0;
+    uint64_t fake_prefetch_total_bytes = 0;
+    uint64_t sdma_prefetch_skipped_threshold = 0;
+    uint64_t sdma_prefetch_skipped_min_bytes = 0;
+    uint64_t prefetch_reassigned_tasks = 0;
+    uint64_t prefetch_reserved_input_bytes = 0;
+    uint64_t prefetch_local_hit_input_bytes = 0;
+    uint64_t prefetch_local_hit_sdma_bytes = 0;
+    uint64_t prefetch_stolen_hit_input_bytes = 0;
+    uint64_t inline_dispatch_input_bytes = 0;
+    uint64_t local_sdma_dispatch_count = 0;
+    uint64_t local_sdma_fake_dispatch_count = 0;
+    uint64_t local_no_sdma_dispatch_count = 0;
+    uint64_t stolen_prefetch_dispatch_count = 0;
+    uint64_t local_sdma_hit_count = 0;
+    uint64_t local_sdma_fake_hit_count = 0;
+    uint64_t local_no_sdma_hit_count = 0;
+    uint64_t stolen_prefetch_hit_count = 0;
+    uint64_t local_sdma_head_cycle = 0;
+    uint64_t local_sdma_fake_head_cycle = 0;
+    uint64_t local_no_sdma_head_cycle = 0;
+    uint64_t stolen_prefetch_head_cycle = 0;
+    uint64_t local_sdma_issue_dispatch_cycle = 0;
+    uint64_t local_sdma_fake_issue_dispatch_cycle = 0;
+    uint64_t local_sdma_issue_start_cycle = 0;
+    uint64_t local_sdma_fake_issue_start_cycle = 0;
+    uint64_t prefetch_prepare_pop_cycle = 0;
+    uint64_t prefetch_prepare_build_cycle = 0;
+    uint64_t prefetch_prepare_sdma_cycle = 0;
+    uint64_t inline_head_cycle = 0;
+    uint64_t inline_head_count = 0;
 
     bool made_progress = false;
 
-    auto issue_dispatch = [&](int core_id, int task_id, int payload_idx) -> void {
+    auto issue_dispatch = [&](int core_id, int task_id, int payload_idx, PrefetchDispatchKind prefetch_kind,
+                              uint64_t task_input_bytes, uint64_t sdma_bytes,
+                              uint64_t issue_timestamp) -> void {
         if (profiling_enabled) {
             dispatch_timestamps_[core_id] = get_sys_cnt_aicpu();
             if (core_dispatch_counts_[core_id] >= PLATFORM_PROF_BUFFER_SIZE) {
@@ -700,9 +842,97 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
         write_reg(core_id_to_reg_addr_[core_id], RegId::DATA_MAIN_BASE, encoded_value + 1);
         s_current_payload_index[core_id] = payload_idx;
         executing_task_ids_[core_id] = task_id;
+        dispatch_used_prefetch_[core_id] = prefetch_kind != PREFETCH_DISPATCH_INLINE ? 1 : 0;
+        dispatch_prefetch_kind_[core_id] = static_cast<uint8_t>(prefetch_kind);
+        dispatch_task_input_bytes_[core_id] = task_input_bytes;
+        dispatch_sdma_bytes_[core_id] = sdma_bytes;
+        dispatch_prefetch_issue_timestamps_[core_id] = issue_timestamp;
+        if (issue_timestamp > 0 && dispatch_timestamps_[core_id] >= issue_timestamp) {
+            uint64_t slack_cycle = dispatch_timestamps_[core_id] - issue_timestamp;
+            if (prefetch_kind == PREFETCH_DISPATCH_LOCAL_SDMA) {
+                local_sdma_issue_dispatch_cycle += slack_cycle;
+            } else if (prefetch_kind == PREFETCH_DISPATCH_LOCAL_SDMA_FAKE) {
+                local_sdma_fake_issue_dispatch_cycle += slack_cycle;
+            }
+        }
+        switch (prefetch_kind) {
+            case PREFETCH_DISPATCH_LOCAL_SDMA:
+                local_sdma_dispatch_count++;
+                prefetch_local_hit_input_bytes += task_input_bytes;
+                prefetch_local_hit_sdma_bytes += sdma_bytes;
+                break;
+            case PREFETCH_DISPATCH_LOCAL_SDMA_FAKE:
+                local_sdma_fake_dispatch_count++;
+                prefetch_local_hit_input_bytes += task_input_bytes;
+                break;
+            case PREFETCH_DISPATCH_LOCAL_NO_SDMA:
+                local_no_sdma_dispatch_count++;
+                prefetch_local_hit_input_bytes += task_input_bytes;
+                break;
+            case PREFETCH_DISPATCH_STOLEN:
+                stolen_prefetch_dispatch_count++;
+                prefetch_stolen_hit_input_bytes += task_input_bytes;
+                break;
+            case PREFETCH_DISPATCH_INLINE:
+            default:
+                inline_dispatch_input_bytes += task_input_bytes;
+                break;
+        }
         cur_thread_tasks_in_flight++;
         made_progress = true;
         DEV_DEBUG("Thread %d: Dispatching PTO2 task %d to core %d", thread_idx, task_id, core_id);
+    };
+
+    auto try_take_prefetched_task = [&](int core_id, Handshake* target_h, int32_t& task_id,
+                                        uint64_t& task_input_bytes, uint64_t& sdma_bytes,
+                                        uint64_t& issue_timestamp) -> bool {
+        for (int j = 0; j < core_num; j++) {
+            int donor_core_id = cur_thread_cores[j];
+            if (donor_core_id == core_id) {
+                continue;
+            }
+            if (executing_task_ids_[donor_core_id] == AICPU_TASK_INVALID) {
+                continue;
+            }
+            if (!prefetch_valid_[donor_core_id]) {
+                continue;
+            }
+
+            Handshake* donor_h = &hank[donor_core_id];
+            if (donor_h->core_type != target_h->core_type) {
+                continue;
+            }
+
+            task_id = prefetch_task_id_[donor_core_id];
+            task_input_bytes = prefetch_task_input_bytes_[donor_core_id];
+            sdma_bytes = prefetch_sdma_bytes_[donor_core_id];
+            issue_timestamp = prefetch_issue_timestamps_[donor_core_id];
+            prefetch_valid_[donor_core_id] = 0;
+            prefetch_task_id_[donor_core_id] = AICPU_TASK_INVALID;
+            prefetch_payload_idx_[donor_core_id] = 0;
+            prefetch_task_input_bytes_[donor_core_id] = 0;
+            prefetch_sdma_bytes_[donor_core_id] = 0;
+            prefetch_issue_timestamps_[donor_core_id] = 0;
+
+            prefetch_reassigned_tasks++;
+            return true;
+        }
+
+        return false;
+    };
+
+    auto approx_ready_queue_depth = [&](CoreType core_type) -> int {
+        int depth = 0;
+        if (core_type == CoreType::AIC) {
+            for (int shard = 0; shard < active_shards_; shard++) {
+                depth += ready_queue_aic_tail_[shard] - ready_queue_aic_head_[shard];
+            }
+        } else {
+            for (int shard = 0; shard < active_shards_; shard++) {
+                depth += ready_queue_aiv_tail_[shard] - ready_queue_aiv_head_[shard];
+            }
+        }
+        return depth;
     };
 
     while (true) {
@@ -755,6 +985,14 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                 PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][current_idx];
                 int32_t task_id = executing_task_ids_[core_id];
                 executing_task_ids_[core_id] = AICPU_TASK_INVALID;
+                PrefetchDispatchKind prefetch_kind =
+                    static_cast<PrefetchDispatchKind>(dispatch_prefetch_kind_[core_id]);
+                uint64_t prefetch_issue_ts = dispatch_prefetch_issue_timestamps_[core_id];
+                dispatch_used_prefetch_[core_id] = 0;
+                dispatch_prefetch_kind_[core_id] = PREFETCH_DISPATCH_INLINE;
+                dispatch_task_input_bytes_[core_id] = 0;
+                dispatch_sdma_bytes_[core_id] = 0;
+                dispatch_prefetch_issue_timestamps_[core_id] = 0;
 
                 // Write AICPU dispatch/finish timestamps into the PerfRecord
                 if (profiling_enabled) {
@@ -769,6 +1007,40 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                             perf_aicpu_record_dispatch_and_finish_time(record,
                                                                         dispatch_timestamps_[core_id],
                                                                         finish_ts);
+                            if (record->start_time >= dispatch_timestamps_[core_id]) {
+                                uint64_t head_cycle = record->start_time - dispatch_timestamps_[core_id];
+                                if (prefetch_issue_ts > 0 && record->start_time >= prefetch_issue_ts) {
+                                    uint64_t issue_start_cycle = record->start_time - prefetch_issue_ts;
+                                    if (prefetch_kind == PREFETCH_DISPATCH_LOCAL_SDMA) {
+                                        local_sdma_issue_start_cycle += issue_start_cycle;
+                                    } else if (prefetch_kind == PREFETCH_DISPATCH_LOCAL_SDMA_FAKE) {
+                                        local_sdma_fake_issue_start_cycle += issue_start_cycle;
+                                    }
+                                }
+                                switch (prefetch_kind) {
+                                    case PREFETCH_DISPATCH_LOCAL_SDMA:
+                                        local_sdma_head_cycle += head_cycle;
+                                        local_sdma_hit_count++;
+                                        break;
+                                    case PREFETCH_DISPATCH_LOCAL_SDMA_FAKE:
+                                        local_sdma_fake_head_cycle += head_cycle;
+                                        local_sdma_fake_hit_count++;
+                                        break;
+                                    case PREFETCH_DISPATCH_LOCAL_NO_SDMA:
+                                        local_no_sdma_head_cycle += head_cycle;
+                                        local_no_sdma_hit_count++;
+                                        break;
+                                    case PREFETCH_DISPATCH_STOLEN:
+                                        stolen_prefetch_head_cycle += head_cycle;
+                                        stolen_prefetch_hit_count++;
+                                        break;
+                                    case PREFETCH_DISPATCH_INLINE:
+                                    default:
+                                        inline_head_cycle += head_cycle;
+                                        inline_head_count++;
+                                        break;
+                                }
+                            }
                         }
                     }
                 }
@@ -920,6 +1192,9 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
         CYCLE_COUNT_LAP(sched_complete_cycle);
 
         // Phase 2a: Prefetch next task for running cores (write payload into alternate slot early).
+        if (prefetch_mode_ == Runtime::PREFETCH_MODE_BASELINE) {
+            goto phase2_dispatch;
+        }
         for (int i = 0; i < core_num; i++) {
             int core_id = cur_thread_cores[i];
             if (executing_task_ids_[core_id] == AICPU_TASK_INVALID) {
@@ -929,41 +1204,85 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                 continue;
             }
 
-            int32_t task_id = AICPU_TASK_INVALID;
-            bool is_stolen = false;
-            Handshake* h = &hank[core_id];
-            if (pop_ready_task(h->core_type, thread_idx, task_id, is_stolen
+                int32_t task_id = AICPU_TASK_INVALID;
+                bool is_stolen = false;
+                Handshake* h = &hank[core_id];
+                uint64_t phase2a_t0 = get_sys_cnt_aicpu();
+                if (pop_ready_task(h->core_type, thread_idx, task_id, is_stolen
 #if PTO2_ORCH_PROFILING
                                , sched_dispatch_hit_wait, sched_dispatch_hit_hold, sched_dispatch_miss_wait, sched_dispatch_miss_hold
 #endif
-            )) {
-                int next_idx = 1 - s_current_payload_index[core_id];
-                PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][next_idx];
-                build_pto2_payload(payload, runtime, &task_descriptors[task_id & window_mask], task_descriptors, dep_list_pool, window_size);
-                // SDMA prefetch: push input tensor data into AICore's L2 while core is still busy
-                bool issued_sdma_prefetch = false;
-                if (aicpu_prefetch_available()) {
+                )) {
+                    uint64_t phase2a_t1 = get_sys_cnt_aicpu();
+                    int next_idx = 1 - s_current_payload_index[core_id];
+                    PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][next_idx];
                     PTO2TaskDescriptor* prefetch_task = &task_descriptors[task_id & window_mask];
-                    for (int p = 0; p < prefetch_task->param_count; p++) {
-                        PTOParamType ptype = prefetch_task->params[p].type;
-                        if (ptype == PTOParamType::INPUT || ptype == PTOParamType::INOUT) {
-                            TensorData& td = prefetch_task->params[p].tensor.data();
-                            if (td.buffer.addr != 0 && td.buffer.size > 0) {
-                                aicpu_prefetch_tensor(reinterpret_cast<void*>(td.buffer.addr),
-                                                      static_cast<size_t>(td.buffer.size), thread_idx);
-                                sdma_prefetch_tensor_count++;
-                                issued_sdma_prefetch = true;
+                    build_pto2_payload(payload, runtime, prefetch_task, task_descriptors, dep_list_pool, window_size);
+                    uint64_t phase2a_t2 = get_sys_cnt_aicpu();
+                    uint64_t task_input_bytes = count_prefetchable_input_bytes(prefetch_task);
+                    // SDMA prefetch: push input tensor data into AICore's L2 while core is still busy
+                    bool issued_sdma_prefetch = false;
+                    bool issued_fake_prefetch = false;
+                    uint64_t issued_sdma_bytes = 0;
+                    uint64_t issue_timestamp = 0;
+                    bool allow_sdma_prefetch =
+                        prefetch_mode_ == Runtime::PREFETCH_MODE_SDMA ||
+                        prefetch_mode_ == Runtime::PREFETCH_MODE_SDMA_FAKE;
+                    if (allow_sdma_prefetch && prefetch_mode_ == Runtime::PREFETCH_MODE_SDMA) {
+                        allow_sdma_prefetch = aicpu_prefetch_available();
+                    }
+                    if (allow_sdma_prefetch && sdma_prefetch_min_bytes_ > 0 &&
+                        task_input_bytes < sdma_prefetch_min_bytes_) {
+                        allow_sdma_prefetch = false;
+                        sdma_prefetch_skipped_min_bytes++;
+                    }
+                    if (allow_sdma_prefetch && sdma_prefetch_ready_threshold_ > 0) {
+                        int ready_depth = approx_ready_queue_depth(h->core_type);
+                        if (ready_depth < sdma_prefetch_ready_threshold_) {
+                            allow_sdma_prefetch = false;
+                            sdma_prefetch_skipped_threshold++;
+                        }
+                    }
+                    if (allow_sdma_prefetch) {
+                        issue_timestamp = get_sys_cnt_aicpu();
+                        for (int p = 0; p < prefetch_task->param_count; p++) {
+                            PTOParamType ptype = prefetch_task->params[p].type;
+                            if (ptype == PTOParamType::INPUT || ptype == PTOParamType::INOUT) {
+                                TensorData& td = prefetch_task->params[p].tensor.data();
+                                if (td.buffer.addr != 0 && td.buffer.size > 0) {
+                                    if (prefetch_mode_ == Runtime::PREFETCH_MODE_SDMA) {
+                                        aicpu_prefetch_tensor(reinterpret_cast<void*>(td.buffer.addr),
+                                                          static_cast<size_t>(td.buffer.size), core_id);
+                                        sdma_prefetch_tensor_count++;
+                                        issued_sdma_prefetch = true;
+                                    } else {
+                                        fake_prefetch_tensor_count++;
+                                        issued_fake_prefetch = true;
+                                    }
+                                    issued_sdma_bytes += static_cast<uint64_t>(td.buffer.size);
+                                }
                             }
                         }
                     }
-                }
+                uint64_t phase2a_t3 = get_sys_cnt_aicpu();
+                prefetch_prepare_pop_cycle += (phase2a_t1 - phase2a_t0);
+                prefetch_prepare_build_cycle += (phase2a_t2 - phase2a_t1);
+                prefetch_prepare_sdma_cycle += (phase2a_t3 - phase2a_t2);
                 if (issued_sdma_prefetch) {
                     sdma_prefetch_task_count++;
+                    sdma_prefetch_total_bytes += issued_sdma_bytes;
+                } else if (issued_fake_prefetch) {
+                    fake_prefetch_task_count++;
+                    fake_prefetch_total_bytes += issued_sdma_bytes;
                 }
                 prefetch_task_id_[core_id] = task_id;
                 prefetch_payload_idx_[core_id] = next_idx;
+                prefetch_task_input_bytes_[core_id] = task_input_bytes;
+                prefetch_sdma_bytes_[core_id] = issued_sdma_bytes;
+                prefetch_issue_timestamps_[core_id] = issue_timestamp;
                 prefetch_valid_[core_id] = 1;
                 prefetch_reserved_tasks++;
+                prefetch_reserved_input_bytes += task_input_bytes;
                 made_progress = true;
                 if (is_stolen) ready_pop_steal++; else ready_pop_own++;
 #if PTO2_ORCH_PROFILING
@@ -973,6 +1292,7 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
         }
 
         // Phase 2: Dispatch ready tasks to idle cores (register-based dispatch)
+phase2_dispatch:
         if (cur_thread_tasks_in_flight < core_num) {
             for (int i = 0; i < core_num; i++) {
                 int core_id = cur_thread_cores[i];
@@ -982,14 +1302,36 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                 if (reg_state == TASK_FIN_STATE && executing_task_ids_[core_id] == AICPU_TASK_INVALID) {
                     Handshake* h = &hank[core_id];
                     int32_t task_id = AICPU_TASK_INVALID;
+                    int payload_idx = 0;
+                    uint64_t task_input_bytes = 0;
+                    uint64_t sdma_bytes = 0;
+                    uint64_t issue_timestamp = 0;
                     if (prefetch_valid_[core_id]) {
                         task_id = prefetch_task_id_[core_id];
-                        int payload_idx = prefetch_payload_idx_[core_id];
+                        payload_idx = prefetch_payload_idx_[core_id];
+                        task_input_bytes = prefetch_task_input_bytes_[core_id];
+                        sdma_bytes = prefetch_sdma_bytes_[core_id];
+                        issue_timestamp = prefetch_issue_timestamps_[core_id];
                         prefetch_valid_[core_id] = 0;
                         prefetch_task_id_[core_id] = AICPU_TASK_INVALID;
                         prefetch_payload_idx_[core_id] = 0;
+                        prefetch_task_input_bytes_[core_id] = 0;
+                        prefetch_sdma_bytes_[core_id] = 0;
+                        prefetch_issue_timestamps_[core_id] = 0;
                         prefetch_dispatch_hits++;
-                        issue_dispatch(core_id, task_id, payload_idx);
+                        issue_dispatch(core_id, task_id, payload_idx,
+                                       issue_timestamp > 0 && prefetch_mode_ == Runtime::PREFETCH_MODE_SDMA ? PREFETCH_DISPATCH_LOCAL_SDMA :
+                                       issue_timestamp > 0 && prefetch_mode_ == Runtime::PREFETCH_MODE_SDMA_FAKE ? PREFETCH_DISPATCH_LOCAL_SDMA_FAKE :
+                                       PREFETCH_DISPATCH_LOCAL_NO_SDMA,
+                                       task_input_bytes, sdma_bytes, issue_timestamp);
+                    } else if (try_take_prefetched_task(core_id, h, task_id, task_input_bytes, sdma_bytes, issue_timestamp)) {
+                        PTO2TaskDescriptor* task = &task_descriptors[task_id & window_mask];
+                        payload_idx = 1 - s_current_payload_index[core_id];
+                        PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][payload_idx];
+                        build_pto2_payload(payload, runtime, task, task_descriptors, dep_list_pool, window_size);
+                        prefetch_dispatch_hits++;
+                        issue_dispatch(core_id, task_id, payload_idx, PREFETCH_DISPATCH_STOLEN,
+                                       task_input_bytes, 0, issue_timestamp);
                     } else {
                         bool is_stolen = false;
                         if (pop_ready_task(h->core_type, thread_idx, task_id, is_stolen
@@ -1003,8 +1345,10 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
                             int next_idx = 1 - s_current_payload_index[core_id];
                             PTO2DispatchPayload* payload = &s_pto2_payload_per_core[core_id][next_idx];
                             build_pto2_payload(payload, runtime, task, task_descriptors, dep_list_pool, window_size);
+                            task_input_bytes = count_prefetchable_input_bytes(task);
                             prefetch_dispatch_misses++;
-                            issue_dispatch(core_id, task_id, next_idx);
+                            issue_dispatch(core_id, task_id, next_idx, PREFETCH_DISPATCH_INLINE,
+                                           task_input_bytes, 0, 0);
                         }
                     }
                 }
@@ -1188,11 +1532,78 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
         (unsigned long long)prefetch_dispatch_misses,
         (prefetch_dispatch_hits + prefetch_dispatch_misses) > 0 ?
             100.0 * (double)prefetch_dispatch_hits / (double)(prefetch_dispatch_hits + prefetch_dispatch_misses) : 0.0);
-    DEV_ALWAYS("Thread %d:   reserved_not_dispatched=%lld sdma_prefetch_tasks=%llu sdma_prefetch_tensors=%llu",
+    DEV_ALWAYS("Thread %d:   reserved_not_dispatched=%lld sdma_prefetch_tasks=%llu sdma_prefetch_tensors=%llu fake_prefetch_tasks=%llu fake_prefetch_tensors=%llu",
         thread_idx,
         (long long)(prefetch_reserved_tasks - prefetch_dispatch_hits),
         (unsigned long long)sdma_prefetch_task_count,
-        (unsigned long long)sdma_prefetch_tensor_count);
+        (unsigned long long)sdma_prefetch_tensor_count,
+        (unsigned long long)fake_prefetch_task_count,
+        (unsigned long long)fake_prefetch_tensor_count);
+    DEV_ALWAYS("Thread %d:   bytes: reserved=%llu local_hit=%llu stolen_hit=%llu inline=%llu sdma_issued=%llu sdma_hit=%llu fake_issued=%llu",
+        thread_idx,
+        (unsigned long long)prefetch_reserved_input_bytes,
+        (unsigned long long)prefetch_local_hit_input_bytes,
+        (unsigned long long)prefetch_stolen_hit_input_bytes,
+        (unsigned long long)inline_dispatch_input_bytes,
+        (unsigned long long)sdma_prefetch_total_bytes,
+        (unsigned long long)prefetch_local_hit_sdma_bytes,
+        (unsigned long long)fake_prefetch_total_bytes);
+    if (sdma_prefetch_ready_threshold_ > 0) {
+        DEV_ALWAYS("Thread %d:   sdma_trigger: ready_threshold=%d skipped=%llu",
+            thread_idx, sdma_prefetch_ready_threshold_,
+            (unsigned long long)sdma_prefetch_skipped_threshold);
+    }
+    if (sdma_prefetch_min_bytes_ > 0) {
+        DEV_ALWAYS("Thread %d:   sdma_min_bytes: threshold=%llu skipped=%llu",
+            thread_idx,
+            (unsigned long long)sdma_prefetch_min_bytes_,
+            (unsigned long long)sdma_prefetch_skipped_min_bytes);
+    }
+    DEV_ALWAYS("Thread %d:   reassigned=%llu (idle core took prefetched task from busy peer)",
+        thread_idx, (unsigned long long)prefetch_reassigned_tasks);
+    DEV_ALWAYS("Thread %d:   phase2a:      pop=%5.0fus build=%5.0fus sdma=%5.0fus",
+        thread_idx,
+        (double)cycles_to_us(prefetch_prepare_pop_cycle),
+        (double)cycles_to_us(prefetch_prepare_build_cycle),
+        (double)cycles_to_us(prefetch_prepare_sdma_cycle));
+    double inline_head_us = inline_head_count > 0 ? cycles_to_us(inline_head_cycle) / inline_head_count : 0.0;
+    double local_sdma_head_us = local_sdma_hit_count > 0 ? cycles_to_us(local_sdma_head_cycle) / local_sdma_hit_count : 0.0;
+    double local_sdma_fake_head_us = local_sdma_fake_hit_count > 0 ? cycles_to_us(local_sdma_fake_head_cycle) / local_sdma_fake_hit_count : 0.0;
+    double local_no_sdma_head_us = local_no_sdma_hit_count > 0 ? cycles_to_us(local_no_sdma_head_cycle) / local_no_sdma_hit_count : 0.0;
+    double stolen_head_us = stolen_prefetch_hit_count > 0 ? cycles_to_us(stolen_prefetch_head_cycle) / stolen_prefetch_hit_count : 0.0;
+    double local_sdma_issue_dispatch_us = local_sdma_dispatch_count > 0 ? cycles_to_us(local_sdma_issue_dispatch_cycle) / local_sdma_dispatch_count : 0.0;
+    double local_sdma_fake_issue_dispatch_us = local_sdma_fake_dispatch_count > 0 ? cycles_to_us(local_sdma_fake_issue_dispatch_cycle) / local_sdma_fake_dispatch_count : 0.0;
+    double local_sdma_issue_start_us = local_sdma_hit_count > 0 ? cycles_to_us(local_sdma_issue_start_cycle) / local_sdma_hit_count : 0.0;
+    double local_sdma_fake_issue_start_us = local_sdma_fake_hit_count > 0 ? cycles_to_us(local_sdma_fake_issue_start_cycle) / local_sdma_fake_hit_count : 0.0;
+    double estimated_head_saved_us =
+        (inline_head_us > local_sdma_head_us && local_sdma_hit_count > 0)
+            ? (inline_head_us - local_sdma_head_us) * local_sdma_hit_count
+            : 0.0;
+    DEV_ALWAYS("Thread %d:   dispatch->start: local_sdma=%0.3fus (%llu) fake_sdma=%0.3fus (%llu) local_nosdma=%0.3fus (%llu) stolen=%0.3fus (%llu) inline=%0.3fus (%llu)",
+        thread_idx,
+        local_sdma_head_us,
+        (unsigned long long)local_sdma_hit_count,
+        local_sdma_fake_head_us,
+        (unsigned long long)local_sdma_fake_hit_count,
+        local_no_sdma_head_us,
+        (unsigned long long)local_no_sdma_hit_count,
+        stolen_head_us,
+        (unsigned long long)stolen_prefetch_hit_count,
+        inline_head_us,
+        (unsigned long long)inline_head_count);
+    DEV_ALWAYS("Thread %d:   issue->dispatch: local_sdma=%0.3fus fake_sdma=%0.3fus | issue->start: local_sdma=%0.3fus fake_sdma=%0.3fus",
+        thread_idx,
+        local_sdma_issue_dispatch_us,
+        local_sdma_fake_issue_dispatch_us,
+        local_sdma_issue_start_us,
+        local_sdma_fake_issue_start_us);
+    DEV_ALWAYS("Thread %d:   effectiveness: local_sdma_hit_rate=%0.1f%% fake_issue_hit_rate=%0.1f%% sdma_byte_hit_rate=%0.1f%% est_head_saved=%0.3fus",
+        thread_idx,
+        sdma_prefetch_task_count > 0 ? 100.0 * (double)local_sdma_dispatch_count / (double)sdma_prefetch_task_count : 0.0,
+        fake_prefetch_task_count > 0 ? 100.0 * (double)local_sdma_fake_dispatch_count / (double)fake_prefetch_task_count : 0.0,
+        sdma_prefetch_total_bytes > 0 ? 100.0 * (double)prefetch_local_hit_sdma_bytes /
+                (double)sdma_prefetch_total_bytes : 0.0,
+        estimated_head_saved_us);
 
     // --- Lock Contention (ready_q) ---
     DEV_ALWAYS("Thread %d: --- Lock Contention (ready_q) ---", thread_idx);
@@ -1231,6 +1642,7 @@ int AicpuExecutor::resolve_and_dispatch_pto2(Runtime* runtime, int thread_idx,
 
 int AicpuExecutor::run(Runtime* runtime) {
     int thread_idx = thread_idx_++;
+    DEV_ALWAYS("AICPU_RUN_START: thread=%d", thread_idx);
 
     DEV_INFO("Thread %d: Start", thread_idx);
 
@@ -1239,94 +1651,132 @@ int AicpuExecutor::run(Runtime* runtime) {
 
     // Thread 3 when 4 AICPU threads: orchestrator (no cores)
     if (thread_num_ == 4 && thread_idx == 3) {
+        DEV_ALWAYS("AICPU_ORCH_THREAD_ENTER: thread=%d host_orch=%d", thread_idx,
+                   runtime->get_orch_built_on_host() ? 1 : 0);
         if (runtime->get_orch_built_on_host()) {
             DEV_INFO("Thread 3: Host orchestration mode, no-op");
         } else {
             DEV_INFO("Thread 3: Device orchestration, loading SO via dlopen");
+            uint64_t orch_enter_cycle = get_sys_cnt_aicpu();
 
             // Get SO binary from runtime
             const void* so_data = runtime->get_device_orch_so_data();
             size_t so_size = runtime->get_device_orch_so_size();
+            uint64_t so_hash = hash_orchestration_so(so_data, so_size);
 
             if (so_data == nullptr || so_size == 0) {
                 DEV_ERROR("Thread 3: Device orchestration SO not set");
                 return -1;
             }
+            DeviceOrchestrationFunc orch_func = orch_func_;
+            DeviceOrchestrationConfigFunc config_func = orch_config_func_;
 
-            // /dev/shm, /tmp, and memfd are mounted noexec on real hardware
-            // Try multiple paths that may allow execution on AICPU
-            char so_path[256];
-            bool file_created = false;
-
-            // List of candidate paths to try (in order of preference)
-            const char* candidate_dirs[] = {
-                "/usr/lib64/aicpu_kernels/0/aicpu_kernels_device",
-                "/usr/lib64",
-                "/lib64",
-                "/var/tmp",
-                "/tmp"  // Fallback, may not work on some AICPU configurations
-            };
-            const int num_candidates = sizeof(candidate_dirs) / sizeof(candidate_dirs[0]);
-
-            for (int i = 0; i < num_candidates && !file_created; i++) {
-                snprintf(so_path, sizeof(so_path), "%s/libdevice_orch_%d.so",
-                         candidate_dirs[i], getpid());
-
-                int fd = open(so_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-                if (fd < 0) {
-                    DEV_INFO("Thread 3: Cannot create SO at %s (errno=%d), trying next path",
-                             so_path, errno);
-                    continue;
+            if (orch_so_handle_ != nullptr && orch_func_ != nullptr &&
+                orch_so_hash_ == so_hash && orch_so_size_ == so_size) {
+                DEV_ALWAYS("AICPU_ORCH_CACHE_HIT: hash=0x%llx size=%zu path=%s",
+                           (unsigned long long)so_hash, so_size, orch_so_path_);
+            } else {
+                if (orch_so_handle_ != nullptr) {
+                    DEV_INFO("Thread 3: Replacing cached orchestration SO (old_hash=0x%llx)",
+                             (unsigned long long)orch_so_hash_);
+                    dlclose(orch_so_handle_);
+                    orch_so_handle_ = nullptr;
+                    orch_func_ = nullptr;
+                    orch_config_func_ = nullptr;
+                    orch_so_hash_ = 0;
+                    orch_so_size_ = 0;
+                    if (orch_so_path_[0] != '\0') {
+                        unlink(orch_so_path_);
+                        orch_so_path_[0] = '\0';
+                    }
                 }
-                ssize_t written = write(fd, so_data, so_size);
-                close(fd);
-                if (written != static_cast<ssize_t>(so_size)) {
-                    DEV_INFO("Thread 3: Cannot write SO to %s (errno=%d), trying next path",
-                             so_path, errno);
-                    unlink(so_path);
-                    continue;
+
+                // /dev/shm, /tmp, and memfd are mounted noexec on real hardware
+                // Try multiple paths that may allow execution on AICPU
+                bool file_created = false;
+
+                // List of candidate paths to try (in order of preference)
+                const char* candidate_dirs[] = {
+                    "/usr/lib64/aicpu_kernels/0/aicpu_kernels_device",
+                    "/usr/lib64",
+                    "/lib64",
+                    "/var/tmp",
+                    "/tmp"  // Fallback, may not work on some AICPU configurations
+                };
+                const int num_candidates = sizeof(candidate_dirs) / sizeof(candidate_dirs[0]);
+
+                for (int i = 0; i < num_candidates && !file_created; i++) {
+                    snprintf(orch_so_path_, sizeof(orch_so_path_), "%s/libdevice_orch_%d_%llx.so",
+                             candidate_dirs[i], getpid(), (unsigned long long)so_hash);
+
+                    int fd = open(orch_so_path_, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+                    if (fd < 0) {
+                        DEV_INFO("Thread 3: Cannot create SO at %s (errno=%d), trying next path",
+                                 orch_so_path_, errno);
+                        continue;
+                    }
+                    ssize_t written = write(fd, so_data, so_size);
+                    close(fd);
+                    if (written != static_cast<ssize_t>(so_size)) {
+                        DEV_INFO("Thread 3: Cannot write SO to %s (errno=%d), trying next path",
+                                 orch_so_path_, errno);
+                        unlink(orch_so_path_);
+                        orch_so_path_[0] = '\0';
+                        continue;
+                    }
+                    file_created = true;
+                    DEV_INFO("Thread 3: Created SO file at %s (%zu bytes)", orch_so_path_, so_size);
                 }
-                file_created = true;
-                DEV_INFO("Thread 3: Created SO file at %s (%zu bytes)", so_path, so_size);
-            }
 
-            if (!file_created) {
-                DEV_ERROR("Thread 3: Failed to create SO file in any candidate path");
-                return -1;
-            }
+                if (!file_created) {
+                    DEV_ERROR("Thread 3: Failed to create SO file in any candidate path");
+                    return -1;
+                }
 
-            // dlopen the SO
-            dlerror();  // Clear any existing error before dlopen
-            void* handle = dlopen(so_path, RTLD_LAZY | RTLD_LOCAL);
-            const char* dlopen_err = dlerror();
-            if (handle == nullptr) {
-                DEV_ERROR("Thread 3: dlopen failed: %s", dlopen_err ? dlopen_err : "unknown");
-                unlink(so_path);
-                return -1;
-            }
-            DEV_INFO("Thread 3: dlopen succeeded, handle=%p", handle);
+                // dlopen the SO
+                dlerror();  // Clear any existing error before dlopen
+                void* handle = dlopen(orch_so_path_, RTLD_LAZY | RTLD_LOCAL);
+                const char* dlopen_err = dlerror();
+                if (handle == nullptr) {
+                    DEV_ERROR("Thread 3: dlopen failed: %s", dlopen_err ? dlopen_err : "unknown");
+                    unlink(orch_so_path_);
+                    orch_so_path_[0] = '\0';
+                    return -1;
+                }
+                DEV_INFO("Thread 3: dlopen succeeded, handle=%p", handle);
 
-            // Get the config function to read orchestration parameters
-            dlerror();
-            auto config_func = reinterpret_cast<DeviceOrchestrationConfigFunc>(
-                dlsym(handle, "aicpu_orchestration_config"));
+                // Get the config function to read orchestration parameters
+                dlerror();
+                config_func = reinterpret_cast<DeviceOrchestrationConfigFunc>(
+                    dlsym(handle, "aicpu_orchestration_config"));
 
-            // Get the orchestration entry function
-            dlerror();
-            DeviceOrchestrationFunc orch_func =
-                reinterpret_cast<DeviceOrchestrationFunc>(dlsym(handle, "aicpu_orchestration_entry"));
-            const char* dlsym_error = dlerror();
-            if (dlsym_error != nullptr) {
-                DEV_ERROR("Thread 3: dlsym failed: %s", dlsym_error);
-                dlclose(handle);
-                unlink(so_path);
-                return -1;
-            }
-            if (orch_func == nullptr) {
-                DEV_ERROR("Thread 3: dlsym returned NULL for aicpu_orchestration_entry");
-                dlclose(handle);
-                unlink(so_path);
-                return -1;
+                // Get the orchestration entry function
+                dlerror();
+                orch_func =
+                    reinterpret_cast<DeviceOrchestrationFunc>(dlsym(handle, "aicpu_orchestration_entry"));
+                const char* dlsym_error = dlerror();
+                if (dlsym_error != nullptr) {
+                    DEV_ERROR("Thread 3: dlsym failed: %s", dlsym_error);
+                    dlclose(handle);
+                    unlink(orch_so_path_);
+                    orch_so_path_[0] = '\0';
+                    return -1;
+                }
+                if (orch_func == nullptr) {
+                    DEV_ERROR("Thread 3: dlsym returned NULL for aicpu_orchestration_entry");
+                    dlclose(handle);
+                    unlink(orch_so_path_);
+                    orch_so_path_[0] = '\0';
+                    return -1;
+                }
+
+                orch_so_handle_ = handle;
+                orch_func_ = orch_func;
+                orch_config_func_ = config_func;
+                orch_so_hash_ = so_hash;
+                orch_so_size_ = so_size;
+                DEV_ALWAYS("AICPU_ORCH_CACHE_STORE: hash=0x%llx size=%zu path=%s",
+                           (unsigned long long)orch_so_hash_, orch_so_size_, orch_so_path_);
             }
 
             uint64_t* args = runtime->get_orch_args();
@@ -1348,6 +1798,7 @@ int AicpuExecutor::run(Runtime* runtime) {
             } else {
                 DEV_INFO("Thread 3: No config function, using defaults");
             }
+            uint64_t orch_after_config_cycle = get_sys_cnt_aicpu();
 
             // Apply ring buffer size overrides from Runtime (set by host env vars)
             if (runtime->pto2_task_window_size > 0) {
@@ -1364,8 +1815,6 @@ int AicpuExecutor::run(Runtime* runtime) {
 
             if (expected_arg_count > 0 && arg_count < expected_arg_count) {
                 DEV_ERROR("Thread 3: arg_count %d < expected %d", arg_count, expected_arg_count);
-                dlclose(handle);
-                unlink(so_path);
                 return -1;
             }
 
@@ -1374,34 +1823,68 @@ int AicpuExecutor::run(Runtime* runtime) {
             PTO2SharedMemoryHeader* header = static_cast<PTO2SharedMemoryHeader*>(sm_ptr);
             void* gm_heap = runtime->get_pto2_gm_heap_ptr();
 
-            // Create shared memory handle and runtime (ops table populated inside)
-            uint64_t sm_size = pto2_sm_calculate_size(task_window_size, dep_list_pool_size);
-            PTO2SharedMemoryHandle* sm_handle =
-                pto2_sm_create_from_buffer(sm_ptr, sm_size, task_window_size,
-                                            heap_size, dep_list_pool_size);
-            if (!sm_handle) {
-                DEV_ERROR("Thread 3: Failed to create shared memory handle");
-                dlclose(handle);
-                unlink(so_path);
-                return -1;
+            // Reuse the orchestration runtime when the underlying shared memory
+            // layout and GM heap are unchanged across launches.
+            bool reuse_orch_runtime =
+                orch_runtime_ != nullptr &&
+                orch_runtime_sm_base_ == sm_ptr &&
+                orch_runtime_gm_heap_ == gm_heap &&
+                orch_runtime_task_window_size_ == task_window_size &&
+                orch_runtime_heap_size_ == heap_size &&
+                orch_runtime_dep_list_pool_size_ == dep_list_pool_size;
+            PTO2Runtime* rt = nullptr;
+            PTO2SharedMemoryHandle* sm_handle = nullptr;
+            if (reuse_orch_runtime) {
+                rt = orch_runtime_;
+                sm_handle = rt->sm_handle;
+                pto2_runtime_set_mode(rt, PTO2_MODE_EXECUTE);
+                pto2_runtime_reset(rt);
+            } else {
+                if (orch_runtime_ != nullptr) {
+                    pto2_runtime_destroy(orch_runtime_);
+                    orch_runtime_ = nullptr;
+                    orch_runtime_sm_base_ = nullptr;
+                    orch_runtime_gm_heap_ = nullptr;
+                    orch_runtime_task_window_size_ = 0;
+                    orch_runtime_heap_size_ = 0;
+                    orch_runtime_dep_list_pool_size_ = 0;
+                }
+
+                uint64_t sm_size = pto2_sm_calculate_size(task_window_size, dep_list_pool_size);
+                sm_handle = pto2_sm_create_from_buffer(sm_ptr, sm_size, task_window_size,
+                                                       heap_size, dep_list_pool_size);
+                if (!sm_handle) {
+                    DEV_ERROR("Thread 3: Failed to create shared memory handle");
+                    return -1;
+                }
             }
+            uint64_t orch_after_sm_cycle = get_sys_cnt_aicpu();
 
             // Signal scheduler threads that SM header is initialized
             sm_header_ready_.store(true, std::memory_order_release);
 
-            PTO2Runtime* rt = pto2_runtime_create_from_sm(PTO2_MODE_EXECUTE,
-                                                            sm_handle, gm_heap, heap_size);
-            if (!rt) {
-                DEV_ERROR("Thread 3: Failed to create PTO2Runtime");
-                pto2_sm_destroy(sm_handle);
-                dlclose(handle);
-                unlink(so_path);
-                return -1;
+            if (!reuse_orch_runtime) {
+                rt = pto2_runtime_create_from_sm(PTO2_MODE_EXECUTE, sm_handle, gm_heap, heap_size);
+                if (!rt) {
+                    DEV_ERROR("Thread 3: Failed to create PTO2Runtime");
+                    pto2_sm_destroy(sm_handle);
+                    return -1;
+                }
+                orch_runtime_ = rt;
+                orch_runtime_sm_base_ = sm_ptr;
+                orch_runtime_gm_heap_ = gm_heap;
+                orch_runtime_task_window_size_ = task_window_size;
+                orch_runtime_heap_size_ = heap_size;
+                orch_runtime_dep_list_pool_size_ = dep_list_pool_size;
             }
+            uint64_t orch_after_runtime_cycle = get_sys_cnt_aicpu();
 
             // Wait for scheduler's one-time init to complete (ensures memset has executed)
+            uint64_t wait_spins = 0;
             while (!pto2_init_complete_.load(std::memory_order_acquire)) {
+                ++wait_spins;
             }
+            uint64_t orch_after_wait_cycle = get_sys_cnt_aicpu();
 
             // Set orchestrator's aicpu parallel mode pointers
             uint64_t ws = header->task_window_size;
@@ -1419,6 +1902,19 @@ int AicpuExecutor::run(Runtime* runtime) {
 
             // Signal scheduler threads: all pointers are ready, safe to start scheduling.
             orch_pointers_ready_.store(true, std::memory_order_release);
+            uint64_t orch_after_ready_cycle = get_sys_cnt_aicpu();
+
+            DEV_ALWAYS(
+                "AICPU_ORCH_SETUP_TIMING: reuse=%d config=%.3fus sm_create=%.3fus runtime_create=%.3fus "
+                "wait_init=%.3fus setup_ready=%.3fus total_pre_orch=%.3fus spins=%llu",
+                reuse_orch_runtime ? 1 : 0,
+                cycles_to_us(orch_after_config_cycle - orch_enter_cycle),
+                cycles_to_us(orch_after_sm_cycle - orch_after_config_cycle),
+                cycles_to_us(orch_after_runtime_cycle - orch_after_sm_cycle),
+                cycles_to_us(orch_after_wait_cycle - orch_after_runtime_cycle),
+                cycles_to_us(orch_after_ready_cycle - orch_after_wait_cycle),
+                cycles_to_us(orch_after_ready_cycle - orch_enter_cycle),
+                (unsigned long long)wait_spins);
 
             // Call orchestration wrapped in outer scope (matches old PTO2_ORCHESTRATION behavior)
             DEV_ALWAYS("Thread 3: Calling aicpu_orchestration_entry from SO");
@@ -1465,11 +1961,6 @@ int AicpuExecutor::run(Runtime* runtime) {
             // Signal orchestration complete in SM header (needs runtime alive)
             pto2_rt_orchestration_done(rt);
 
-            // The orchestration .so no longer contains static output buffers
-            // (heap is managed by the executor), so we can close immediately
-            dlclose(handle);
-            unlink(so_path);
-
             // Device mode: task count lives in PTO2 shared memory
             void* sm = runtime->get_pto2_gm_sm_ptr();
             PTO2SharedMemoryHeader* sm_header = static_cast<PTO2SharedMemoryHeader*>(sm);
@@ -1487,8 +1978,8 @@ int AicpuExecutor::run(Runtime* runtime) {
             }
             DEV_INFO("Thread 3: All scheduler threads finished, destroying runtime");
 
-            // Safe to destroy — no scheduler thread accesses runtime data anymore
-            pto2_runtime_destroy(rt);
+            // Keep the device-orchestration runtime cached across launches. The
+            // next launch resets it in-place once all scheduler threads finish.
         }
         DEV_INFO("Thread 3: Orchestrator completed");
     } else {
@@ -1532,7 +2023,21 @@ void AicpuExecutor::deinit() {
     for (int i = 0; i < RUNTIME_MAX_WORKER; i++) {
         dispatch_timestamps_[i] = 0;
         core_dispatch_counts_[i] = 0;
+        dispatch_used_prefetch_[i] = 0;
+        dispatch_prefetch_kind_[i] = PREFETCH_DISPATCH_INLINE;
+        dispatch_task_input_bytes_[i] = 0;
+        dispatch_sdma_bytes_[i] = 0;
+        dispatch_prefetch_issue_timestamps_[i] = 0;
+        prefetch_valid_[i] = 0;
+        prefetch_task_id_[i] = AICPU_TASK_INVALID;
+        prefetch_payload_idx_[i] = 0;
+        prefetch_task_input_bytes_[i] = 0;
+        prefetch_sdma_bytes_[i] = 0;
+        prefetch_issue_timestamps_[i] = 0;
     }
+    sdma_prefetch_ready_threshold_ = 0;
+    sdma_prefetch_min_bytes_ = 0;
+    prefetch_mode_ = Runtime::PREFETCH_MODE_TWOSLOT;
 
     completed_tasks_.store(0, std::memory_order_release);
     total_tasks_.store(0, std::memory_order_release);

@@ -20,6 +20,8 @@
 #include <cstring>
 #include <cstdio>
 #include <strings.h>
+#include <vector>
+#include <cerrno>
 
 // shmem host types (must match shmem's layout)
 struct host_stream_info_t {
@@ -29,14 +31,16 @@ struct host_stream_info_t {
     uint32_t sq_id;
     uint32_t cq_id;
     uint32_t logic_cq_id;
-    uint32_t dev_id;
-    uint8_t reserved[4];
+    uint64_t cqe_addr;
+    int32_t dev_id;
+    uint8_t reserved[20];
 };
 
 struct sdma_op_res_info_t {
     uint64_t size;
     uint64_t streams_addr;
     uint64_t workspace_addr;
+    uint8_t reserved[40];
 };
 
 // dlsym function pointer types
@@ -54,13 +58,31 @@ using AclnnExecFn = int (*)(void* ws, uint64_t wsSize, void* executor, void* str
 static constexpr size_t SDMA_WORKSPACE_SIZE = 16 * 1024;
 
 // State for cleanup
-static void* g_prefetch_stream = nullptr;
+static std::vector<void*> g_prefetch_streams;
 static void* g_streams_device_ptr = nullptr;
 static void* g_op_res_device_ptr = nullptr;
 static void* g_opapi_handle = nullptr;
+static void* g_workspace_device_ptr = nullptr;
 
 static bool sdma_prefetch_enabled_by_env()
 {
+    const char* mode = std::getenv("PTO_SDMA_PREFETCH_MODE");
+    if (mode != nullptr && *mode != '\0') {
+        if (strcasecmp(mode, "baseline") == 0 || strcmp(mode, "0") == 0) {
+            return false;
+        }
+        if (strcasecmp(mode, "twoslot") == 0 || strcmp(mode, "1") == 0) {
+            return false;
+        }
+        if (strcasecmp(mode, "sdma") == 0 || strcmp(mode, "2") == 0) {
+            return true;
+        }
+        if (strcasecmp(mode, "sdma_fake") == 0 || strcasecmp(mode, "fake") == 0 ||
+            strcmp(mode, "3") == 0) {
+            return false;
+        }
+    }
+
     const char* value = std::getenv("PTO_ENABLE_SDMA_PREFETCH");
     if (value == nullptr || *value == '\0') {
         return true;
@@ -74,11 +96,51 @@ static bool sdma_prefetch_enabled_by_env()
     return true;
 }
 
-void* host_prefetch_setup()
+static int resolve_channel_count(int requested_count)
+{
+    if (requested_count <= 0) {
+        return requested_count;
+    }
+
+    const char* env = std::getenv("PTO_SDMA_PREFETCH_CHANNELS");
+    if (env == nullptr || *env == '\0') {
+        return requested_count;
+    }
+
+    char* end = nullptr;
+    errno = 0;
+    long parsed = std::strtol(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || parsed <= 0) {
+        LOG_INFO("SDMA prefetch: ignore invalid PTO_SDMA_PREFETCH_CHANNELS=%s", env);
+        return requested_count;
+    }
+
+    int override_count = static_cast<int>(parsed);
+    int final_count = override_count < requested_count ? override_count : requested_count;
+    if (final_count < 1) {
+        final_count = 1;
+    }
+    LOG_INFO("SDMA prefetch: channel override requested=%d env=%d final=%d",
+             requested_count, override_count, final_count);
+    return final_count;
+}
+
+void* host_prefetch_setup(int channel_count)
 {
     if (!sdma_prefetch_enabled_by_env()) {
         LOG_INFO("SDMA prefetch: disabled by PTO_ENABLE_SDMA_PREFETCH");
         return nullptr;
+    }
+
+    channel_count = resolve_channel_count(channel_count);
+    if (channel_count <= 0) {
+        LOG_INFO("SDMA prefetch: disabled (invalid channel_count=%d)", channel_count);
+        return nullptr;
+    }
+
+    if (!g_prefetch_streams.empty() || g_streams_device_ptr != nullptr ||
+        g_op_res_device_ptr != nullptr || g_workspace_device_ptr != nullptr) {
+        host_prefetch_teardown(nullptr);
     }
 
     // Resolve all required APIs via dlsym
@@ -113,54 +175,60 @@ void* host_prefetch_setup()
 
     int rc;
 
-    // 1. Create device-only stream
-    void* stream = nullptr;
-    rc = aclrtCreateStreamWithConfig(reinterpret_cast<aclrtStream*>(&stream), 0, 0x20);  // ACL_STREAM_DEVICE_USE_ONLY
-    if (rc != 0 || !stream) {
-        LOG_INFO("SDMA prefetch: create device stream failed (rc=%d)", rc);
-        return nullptr;
-    }
-    g_prefetch_stream = stream;
-
-    // Get stream metadata
-    host_stream_info_t si = {};
-    si.stream_ = reinterpret_cast<uint64_t>(stream);
-
-    int32_t stream_id = 0;
-    aclrtStreamGetId(reinterpret_cast<aclrtStream>(stream), &stream_id);
-    si.stream_id = stream_id;
-    rtStreamGetSqid(stream, &si.sq_id);
-    rtStreamGetCqid(stream, &si.cq_id, &si.logic_cq_id);
-
     int32_t dev_id = -1;
     aclrtGetDevice(&dev_id);
-    si.dev_id = static_cast<uint32_t>(dev_id);
     void* ctx = nullptr;
     aclrtGetCurrentContext(&ctx);
-    si.ctx_ = reinterpret_cast<uint64_t>(ctx);
 
-    LOG_INFO("SDMA prefetch: stream created (sid=%d sq=%u cq=%u)", stream_id, si.sq_id, si.cq_id);
+    void* workspace = nullptr;
+    std::vector<host_stream_info_t> stream_infos(static_cast<size_t>(channel_count));
+    g_prefetch_streams.reserve(static_cast<size_t>(channel_count));
+    for (int i = 0; i < channel_count; ++i) {
+        void* stream = nullptr;
+        rc = aclrtCreateStreamWithConfig(reinterpret_cast<aclrtStream*>(&stream), 0, 0x20);  // ACL_STREAM_DEVICE_USE_ONLY
+        if (rc != 0 || !stream) {
+            LOG_INFO("SDMA prefetch: create device stream %d/%d failed (rc=%d)", i, channel_count, rc);
+            goto fail_streams;
+        }
+        g_prefetch_streams.push_back(stream);
+
+        host_stream_info_t& si = stream_infos[static_cast<size_t>(i)];
+        si.stream_ = reinterpret_cast<uint64_t>(stream);
+        si.ctx_ = reinterpret_cast<uint64_t>(ctx);
+        si.dev_id = dev_id;
+
+        int32_t stream_id = 0;
+        aclrtStreamGetId(reinterpret_cast<aclrtStream>(stream), &stream_id);
+        si.stream_id = stream_id;
+        rtStreamGetSqid(stream, &si.sq_id);
+        rtStreamGetCqid(stream, &si.cq_id, &si.logic_cq_id);
+
+        if (i < 4 || i == channel_count - 1) {
+            LOG_INFO("SDMA prefetch: stream[%d/%d] created (sid=%d sq=%u cq=%u)",
+                     i, channel_count, stream_id, si.sq_id, si.cq_id);
+        }
+    }
 
     // 2. Allocate workspace
-    void* workspace = nullptr;
     rc = aclrtMalloc(&workspace, SDMA_WORKSPACE_SIZE, ACL_MEM_MALLOC_HUGE_FIRST);
     if (rc != 0) {
         LOG_ERROR("SDMA prefetch: workspace malloc failed");
-        goto fail_stream;
+        goto fail_streams;
     }
     aclrtMemset(workspace, SDMA_WORKSPACE_SIZE, 0, SDMA_WORKSPACE_SIZE);
 
     // 3. Copy stream info to device
     {
         void* si_dev = nullptr;
-        rc = aclrtMalloc(&si_dev, sizeof(si), ACL_MEM_MALLOC_HUGE_FIRST);
+        size_t stream_infos_size = stream_infos.size() * sizeof(host_stream_info_t);
+        rc = aclrtMalloc(&si_dev, stream_infos_size, ACL_MEM_MALLOC_HUGE_FIRST);
         if (rc != 0) goto fail_workspace;
-        aclrtMemcpy(si_dev, sizeof(si), &si, sizeof(si), ACL_MEMCPY_HOST_TO_DEVICE);
+        aclrtMemcpy(si_dev, stream_infos_size, stream_infos.data(), stream_infos_size, ACL_MEMCPY_HOST_TO_DEVICE);
         g_streams_device_ptr = si_dev;
 
         // 4. Prepare op_res_info
         sdma_op_res_info_t op_res = {};
-        op_res.size = 1;
+        op_res.size = static_cast<uint64_t>(stream_infos.size());
         op_res.streams_addr = reinterpret_cast<uint64_t>(si_dev);
         op_res.workspace_addr = reinterpret_cast<uint64_t>(workspace);
 
@@ -229,6 +297,7 @@ void* host_prefetch_setup()
         if (rc != 0) goto fail_op_dev;
     }
 
+    g_workspace_device_ptr = workspace;
     return workspace;
 
 fail_op_dev:
@@ -239,21 +308,27 @@ fail_si_dev:
     g_streams_device_ptr = nullptr;
 fail_workspace:
     aclrtFree(workspace);
-fail_stream:
-    aclrtDestroyStream(reinterpret_cast<aclrtStream>(g_prefetch_stream));
-    g_prefetch_stream = nullptr;
+fail_streams:
+    for (void* stream : g_prefetch_streams) {
+        aclrtDestroyStream(reinterpret_cast<aclrtStream>(stream));
+    }
+    g_prefetch_streams.clear();
     return nullptr;
 }
 
 void host_prefetch_teardown(void* workspace)
 {
-    if (workspace) aclrtFree(workspace);
+    void* workspace_to_free = workspace != nullptr ? workspace : g_workspace_device_ptr;
+    if (workspace_to_free) {
+        aclrtFree(workspace_to_free);
+    }
+    g_workspace_device_ptr = nullptr;
     if (g_op_res_device_ptr) { aclrtFree(g_op_res_device_ptr); g_op_res_device_ptr = nullptr; }
     if (g_streams_device_ptr) { aclrtFree(g_streams_device_ptr); g_streams_device_ptr = nullptr; }
-    if (g_prefetch_stream) {
-        aclrtDestroyStream(reinterpret_cast<aclrtStream>(g_prefetch_stream));
-        g_prefetch_stream = nullptr;
+    for (void* stream : g_prefetch_streams) {
+        aclrtDestroyStream(reinterpret_cast<aclrtStream>(stream));
     }
+    g_prefetch_streams.clear();
     // Don't dlclose opapi — other code may still reference its symbols
     g_opapi_handle = nullptr;
 }
